@@ -1,9 +1,10 @@
 """``modwen mcp``: a read-only MCP server over stdio, so an assistant app (Claude Desktop, Cursor, ...) can look
 up meetings, notes and transcripts. Local only: it speaks JSON-RPC on stdin/stdout and nothing else.
 
-Rules this file keeps (see eleven/work/004-mcp-ai-apps):
-- Off by default. Every ``tools/call`` re-reads ``app.ai_apps_access`` from the config file, so turning the
-  switch off in Settings takes effect on the next call, with no restart.
+Rules this file keeps:
+- Off by default. Every ``tools/call`` re-reads ``app.ai_apps_access`` from the config file (read the way the
+  app reads it, so ``true``, ``1`` and ``"yes"`` all count as on), so turning the switch off in Settings takes
+  effect on the next call, with no restart.
 - The database is opened read-only for the length of one call. It never builds ``Store`` and never uses
   ``Config.data_dir`` / ``Config.db_path`` (they create folders and run the legacy-db migration).
 - Output is built from field allowlists. Audio, voiceprints, wrapped keys, emails, consent data, error text and
@@ -23,6 +24,7 @@ import sqlite3
 import sys
 from pathlib import Path
 from typing import Any, BinaryIO
+from urllib.parse import quote
 
 from modwen import __version__
 
@@ -58,8 +60,13 @@ _META_SEARCH_NOTE = "Matches ignore case, Arabic diacritics and hamza/alef/ya/ta
 # characters "smuggle" instructions). LRM, RLM, ZWJ, ZWNJ, ALM (U+061C) and the emoji selector U+FE0F stay:
 # Arabic and Persian spelling and emoji need them. Output drops them (clean) and search folds them out.
 _INVISIBLE_CLASS = (
-    "\U000E0000-\U000E007F\U000E0100-\U000E01EF​⁠-⁤﻿‪-‮⁦-⁩"
-    "᠎ᅟᅠㅤﾠ­͏"
+    "\U000E0000-\U000E007F\U000E0100-\U000E01EF"  # tag characters, variation selectors supplement
+    "\N{ZERO WIDTH SPACE}\N{WORD JOINER}-\N{INVISIBLE PLUS}\N{ZERO WIDTH NO-BREAK SPACE}"  # U+200B U+2060-2064 U+FEFF
+    "\N{LEFT-TO-RIGHT EMBEDDING}-\N{RIGHT-TO-LEFT OVERRIDE}"  # U+202A-202E bidi embeddings and overrides
+    "\N{LEFT-TO-RIGHT ISOLATE}-\N{POP DIRECTIONAL ISOLATE}"  # U+2066-2069 bidi isolates
+    "\N{MONGOLIAN VOWEL SEPARATOR}\N{HANGUL CHOSEONG FILLER}\N{HANGUL JUNGSEONG FILLER}"  # U+180E U+115F U+1160
+    "\N{HANGUL FILLER}\N{HALFWIDTH HANGUL FILLER}"  # U+3164 U+FFA0
+    "\N{SOFT HYPHEN}\N{COMBINING GRAPHEME JOINER}"  # U+00AD U+034F
 )
 _INVISIBLE_CHARS = {c: None for a, _, b in re.findall(r"(.)(-(.))?", _INVISIBLE_CLASS) for c in
                     range(ord(a), ord(b or a) + 1)}
@@ -135,10 +142,12 @@ def _read_settings() -> tuple[bool, str | None]:
     """(access switch, app.data_dir) from the same config file the app uses; unreadable or missing means off.
 
     With ``MODWEN_CONFIG`` set only that file is read; without it only the default config path. A missing file
-    never falls back to ``./config.yaml``.
+    never falls back to ``./config.yaml``. The switch is read with the same coercion the app's ``Config`` applies to
+    a ``bool`` field (``true``, ``1``, ``"yes"`` are on); a missing key or a value that is not a boolean is off.
     """
     try:
         import yaml
+        from pydantic import TypeAdapter, ValidationError
 
         env = os.environ.get("MODWEN_CONFIG")
         if env:
@@ -152,7 +161,11 @@ def _read_settings() -> tuple[bool, str | None]:
         with open(path, encoding="utf-8") as fh:
             app = (yaml.safe_load(fh) or {}).get("app") or {}
         data_dir = app.get("data_dir")
-        return app.get("ai_apps_access") is True, data_dir if isinstance(data_dir, str) else None
+        try:
+            enabled = TypeAdapter(bool).validate_python(app.get("ai_apps_access", False))
+        except ValidationError:
+            enabled = False
+        return enabled, data_dir if isinstance(data_dir, str) else None
     except Exception as exc:
         log.warning("Could not read the config file (%s); AI apps access stays off", type(exc).__name__)
         return False, None
@@ -171,9 +184,21 @@ def _db_path(cfg_data_dir: str | None) -> Path:
     return base / "modwen.db"
 
 
+def _readonly_uri(path: Path) -> str:
+    """A SQLite ``file:`` URI (``mode=ro``) for ``path``, including a network share (``\\\\server\\share\\x.db``).
+
+    ``Path.as_uri()`` makes ``file://server/share/x.db`` for a share, and SQLite refuses any authority but
+    ``localhost`` ("invalid uri authority"). SQLite wants an empty authority and the ``//server/share`` path after it:
+    ``file:////server/share/x.db``. Only ``/`` and ``:`` stay literal, so ``# ? %`` and spaces in a folder name
+    cannot cut the path short.
+    """
+    p = path.resolve().as_posix()
+    return ("file://" if p.startswith("/") else "file:///") + quote(p, safe="/:") + "?mode=ro"
+
+
 def open_readonly(path: Path) -> sqlite3.Connection:
     """A connection that cannot write: ``mode=ro`` plus ``query_only``. Fine next to a live WAL writer."""
-    conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
+    conn = sqlite3.connect(_readonly_uri(path), uri=True, timeout=2)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA query_only = ON")
     return conn
@@ -257,32 +282,47 @@ def _latest_notes(conn: sqlite3.Connection, mid: str) -> tuple[dict, str] | None
     return (data, row["generated_at"]) if isinstance(data, dict) else None
 
 
-def _meeting_dict(conn: sqlite3.Connection, r: sqlite3.Row) -> dict:
-    mid = r["id"]
-    langs: set[str] = set()
-    for (lang,) in conn.execute("SELECT DISTINCT language FROM segments WHERE meeting_id = ?", (mid,)).fetchall():
+def _meeting_dicts(conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> list[dict]:
+    """The list view of a page of meetings: three grouped queries for the whole page, not three per meeting."""
+    if not rows:
+        return []
+    ids = [r["id"] for r in rows]
+    marks = ",".join("?" * len(ids))
+    speakers = dict(conn.execute(f"SELECT meeting_id, COUNT(*) FROM speakers WHERE meeting_id IN ({marks}) "
+                                 "GROUP BY meeting_id", ids).fetchall())
+    langs: dict[str, set[str]] = {}
+    for mid, lang in conn.execute(f"SELECT DISTINCT meeting_id, language FROM segments "
+                                  f"WHERE meeting_id IN ({marks})", ids).fetchall():
         if lang == "mixed":
-            langs.update({"ar", "en"})
+            langs.setdefault(mid, set()).update({"ar", "en"})
         elif lang:
-            langs.add(lang)
-    notes = _latest_notes(conn, mid)
-    items = notes[0].get("action_items") if notes else None
-    return {"id": mid, "title": r["title"], "status": r["status"], "started_at": r["started_at"],
-            "ended_at": r["ended_at"], "duration_ms": r["duration_ms"] or 0,
-            "meeting_language": r["meeting_language"], "languages": sorted(langs),
-            "speaker_count": conn.execute("SELECT COUNT(*) FROM speakers WHERE meeting_id = ?",
-                                          (mid,)).fetchone()[0],
-            "action_item_count": len(items) if isinstance(items, list) else 0}
+            langs.setdefault(mid, set()).add(lang)
+    # Notes whose data is not JSON, or has no action_items list, count 0 (same as _latest_notes + _notes_out).
+    actions = dict(conn.execute(
+        "SELECT n.meeting_id, CASE WHEN json_valid(n.data) AND json_type(n.data, '$.action_items') = 'array' "
+        "THEN json_array_length(n.data, '$.action_items') ELSE 0 END FROM notes n "
+        f"WHERE n.meeting_id IN ({marks}) AND n.version = "
+        "(SELECT MAX(version) FROM notes WHERE meeting_id = n.meeting_id)", ids).fetchall())
+    return [{"id": r["id"], "title": r["title"], "status": r["status"], "started_at": r["started_at"],
+             "ended_at": r["ended_at"], "duration_ms": r["duration_ms"] or 0,
+             "meeting_language": r["meeting_language"], "languages": sorted(langs.get(r["id"], ())),
+             "speaker_count": speakers.get(r["id"], 0), "action_item_count": actions.get(r["id"]) or 0}
+            for r in rows]
+
+
+def _meeting_dict(conn: sqlite3.Connection, r: sqlite3.Row) -> dict:
+    return _meeting_dicts(conn, [r])[0]
 
 
 _MEETING_COLS = "id, title, status, started_at, ended_at, duration_ms, meeting_language, transcript_deleted_at"
-_LIVE = ("recording", "paused")  # still being recorded: hidden from every tool until it ends
-_VISIBLE = "status NOT IN ('discarded', 'recording', 'paused')"
+# The app stores four statuses: recording, processing, ready, failed (a discarded recording is deleted, and pause
+# is only a UI event). A meeting still being recorded is hidden from every tool until it ends.
+_LIVE = ("recording",)
+_VISIBLE = "status != 'recording'"
 
 
 def _find(conn: sqlite3.Connection, mid: str) -> sqlite3.Row:
-    row = conn.execute(f"SELECT {_MEETING_COLS} FROM meetings WHERE id = ? AND status != 'discarded'",
-                       (mid,)).fetchone()
+    row = conn.execute(f"SELECT {_MEETING_COLS} FROM meetings WHERE id = ?", (mid,)).fetchone()
     if row is None:
         raise ToolError("Meeting not found. Use list_meetings or search_transcripts to get a valid meeting_id.")
     if row["status"] in _LIVE:
@@ -299,7 +339,7 @@ def _list_meetings(conn, args):
                         "ORDER BY COALESCE(started_at, created_at) DESC, id LIMIT ? OFFSET ?",
                         (limit, offset)).fetchall()
     nxt = offset + len(rows)
-    return {"meetings": [_meeting_dict(conn, r) for r in rows], "total": total,
+    return {"meetings": _meeting_dicts(conn, rows), "total": total,
             "next_offset": nxt if nxt < total else None}
 
 
@@ -381,8 +421,9 @@ def _search(conn, args):
         raise ToolError("query must be 2 to 200 characters")
     # A raw ASCII query needs no Arabic folding, and SQLite's LIKE already ignores ASCII case: let SQLite scan the
     # text in native code instead of calling Python for every row. (Decided on the raw query: "straße" folds to
-    # the ASCII "strasse" but must still find "Straße".) Text that hides an invisible character inside a word
-    # (a few such characters, found by a native GLOB) also goes through the Python matcher.
+    # the ASCII "strasse" but must still find "Straße".) Text that may hide an invisible character inside a word
+    # also goes through the Python matcher: SQLite's ``instr`` looks for the UTF-8 lead bytes of those characters
+    # (see ``_MAY_HIDE_INVISIBLE``), so ordinary rows never reach Python.
     if query.isascii():
         match = ("({col} LIKE :p ESCAPE '\\' OR (" + _MAY_HIDE_INVISIBLE + " AND amatch({col})))")
         args = {"p": _like(nq)}

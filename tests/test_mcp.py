@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 TITLE_1 = "Release planning"
 TITLE_2 = "Weekly sync"
-TITLE_DISCARDED = "Discarded draft zzz"
+TITLE_LIVE = "Live recording draft zzz"
 TITLE_OLD = "Old retention meeting"
 AR_LINE = "سنطلق الإصدار يوم الخميس"
 AR_LINE_2 = "قال أحمد إن مُدوَّن جاهز"
@@ -31,7 +31,13 @@ ERROR_MARK = "boom-error-text-private"
 STT_MARK = "stt-secret-model"
 WARN_MARK = "warn-private-note"
 CONFIG_MARK = "secret-host.example"
-SECRETS = [EMAIL, WRAPPED.decode(), "VOICEPRINT", CONSENT_MARK, ERROR_MARK, STT_MARK, WARN_MARK, CONFIG_MARK,
+# Invisible characters, written by name so no raw invisible character sits in this file
+ZWSP, BOM, WJ = "\N{ZERO WIDTH SPACE}", "\N{ZERO WIDTH NO-BREAK SPACE}", "\N{WORD JOINER}"
+RLO, LRI, PDI = "\N{RIGHT-TO-LEFT OVERRIDE}", "\N{LEFT-TO-RIGHT ISOLATE}", "\N{POP DIRECTIONAL ISOLATE}"
+ZWNJ, ZWJ, LRM, RLM = ("\N{ZERO WIDTH NON-JOINER}", "\N{ZERO WIDTH JOINER}", "\N{LEFT-TO-RIGHT MARK}",
+                       "\N{RIGHT-TO-LEFT MARK}")
+ALM, VS16 = "\N{ARABIC LETTER MARK}", "\N{VARIATION SELECTOR-16}"
+SECRETS = [EMAIL,WRAPPED.decode(), "VOICEPRINT", CONSENT_MARK, ERROR_MARK, STT_MARK, WARN_MARK, CONFIG_MARK,
            "CmdOrCtrl+Shift+Q", "wrapped_key", "voiceprint", "consent_at"]
 
 
@@ -90,8 +96,8 @@ def seed(cfg):
     st.replace_speakers("m2", [{"id": "spk1", "label": "SPEAKER_00", "display_name": "Omar", "is_self": 0}])
     st.replace_segments("m2", [seg(i, "spk1", f"Sync line number {i} about alpha", "en", i * 1000)
                                for i in range(1, 251)])
-    st.create_meeting(TITLE_DISCARDED, id="m3", status="discarded", started_at="2026-11-04T09:00:00+00:00")
-    st.replace_segments("m3", [seg(1, None, "discarded transcript words", "en", 0)])
+    st.create_meeting(TITLE_LIVE, id="m3", status="recording", started_at="2026-11-04T09:00:00+00:00")
+    st.replace_segments("m3", [seg(1, None, "live transcript words", "en", 0)])
     st.create_meeting(TITLE_OLD, id="m4", status="ready", started_at="2026-10-01T09:00:00+00:00",
                       transcript_deleted_at="2026-11-01T00:00:00+00:00")
     return st
@@ -223,7 +229,7 @@ def test_tools_list_works_when_off(cfg, store):
 def test_list_meetings(on):
     srv = new_server()
     d = data(call(srv, "list_meetings"))
-    assert [m["id"] for m in d["meetings"]] == ["m2", "m1", "m4"]  # newest first, discarded hidden
+    assert [m["id"] for m in d["meetings"]] == ["m2", "m1", "m4"]  # newest first, still-recording hidden
     assert d["total"] == 3 and d["next_offset"] is None
     m1 = next(m for m in d["meetings"] if m["id"] == "m1")
     assert m1["title"] == TITLE_1 and m1["status"] == "ready" and m1["duration_ms"] == 600000
@@ -286,7 +292,8 @@ def test_search_english_case_insensitive_and_literal_wildcards(on):
     assert texts("%%") == []
     assert texts("Plan_B") == ["Plan_B is ready"]  # "_" is not "any one character"
     assert texts("\\x") == []  # a literal backslash then x
-    assert texts("discarded transcript") == []  # discarded meetings are invisible
+    assert texts("live transcript") == []  # a meeting still being recorded is invisible
+    assert data(call(srv, "search_transcripts", query="Live recording draft"))["results"] == []
 
 
 def test_search_arabic_variants(on):
@@ -453,6 +460,7 @@ def test_no_excluded_field_in_any_output(on):
 
     blob = "\n".join(_all_outputs(new_server()))
     assert TITLE_1 in blob and AR_LINE in blob  # the outputs really carry content
+    assert TITLE_LIVE not in blob and "live transcript words" not in blob  # a meeting still recording stays hidden
     for secret in SECRETS + [base64.b64encode(WRAPPED).decode(), WRAPPED.hex()]:
         assert secret not in blob, secret
 
@@ -535,7 +543,7 @@ def test_real_subprocess_garbage_line_does_not_kill_it(on, data_dir):
 
 
 # ---------------------------------------------------------------------------------------------- 9. API
-def _client(cfg):
+def _client(cfg, store=None):
     from fastapi.testclient import TestClient
 
     from modwen.api import create_app
@@ -543,6 +551,8 @@ def _client(cfg):
     from modwen.services import Services
 
     s = Services(cfg, stt_engine_factory=lambda: None, notifier=Notifier(cfg))
+    if store is not None:  # starting the app marks a "recording" meeting with no audio as failed: put the seed back
+        store.update_meeting("m3", status="recording", error=None)
     c = TestClient(create_app(s, token="t"))
     c.cookies.set("mw_token", "t")
     return s, c
@@ -586,7 +596,7 @@ def test_ai_apps_api_requires_the_token(cfg):
 
 
 def test_helper_started_from_the_api_command_sees_the_app_config(cfg, store, monkeypatch, data_dir):
-    s, c = _client(cfg)
+    s, c = _client(cfg, store)
     c.put("/api/settings", json={"app.ai_apps_access": True})
     env = c.get("/api/ai-apps").json()["client_config"]["mcpServers"]["modwen"]["env"]
     monkeypatch.chdir(data_dir)
@@ -638,7 +648,7 @@ def _add_meeting(store, mid, title, status, lines, started="2026-12-01T09:00:00+
 
 def test_helper_started_from_the_api_json_ignores_modules_in_its_cwd(cfg, store, data_dir):
     """F1: `-P` keeps the assistant app's working folder off sys.path (a planted yaml.py / modwen/ must not run)."""
-    s, c = _client(cfg)
+    s, c = _client(cfg, store)
     c.put("/api/settings", json={"app.ai_apps_access": True})
     server = c.get("/api/ai-apps").json()["client_config"]["mcpServers"]["modwen"]
     assert server["args"][0] == "-P"
@@ -762,10 +772,10 @@ def test_query_that_folds_to_nothing_is_rejected(on):
 
 def test_content_is_labelled_and_invisible_characters_are_stripped(on, store):
     tag = "".join(chr(0xE0000 + ord(ch)) for ch in "ignore")  # tag characters spell hidden text
-    dirty = f"hello{tag}​ wor‮ld﻿⁠⁦⁩ ok\U000E0041"
-    zwnj = "می‌خواهم"  # Persian/Arabic-script text needs the ZWNJ
-    _add_meeting(store, "m6", f"Ti​tle {tag}Smuggle", "ready", [dirty, zwnj, "ltr‎word‏‍"])
-    store.save_notes("m6", {"summary": {"en": f"sum​mary{tag}", "ar": zwnj}, "key_points": [],
+    dirty = f"hello{tag}{ZWSP} wor{RLO}ld{BOM}{WJ}{LRI}{PDI} ok\U000E0041"
+    zwnj = "می" + ZWNJ + "خواهم"  # Persian/Arabic-script text needs the ZWNJ
+    _add_meeting(store, "m6", f"Ti{ZWSP}tle {tag}Smuggle", "ready", [dirty, zwnj, f"ltr{LRM}word{RLM}{ZWJ}"])
+    store.save_notes("m6", {"summary": {"en": f"sum{ZWSP}mary{tag}", "ar": zwnj}, "key_points": [],
                             "decisions": [], "action_items": [], "open_questions": []},
                      llm_profile="p", model="m", prompt_version="v")
     srv = new_server()
@@ -774,12 +784,12 @@ def test_content_is_labelled_and_invisible_characters_are_stripped(on, store):
     for res in results:
         assert res["content"][0] == {"type": "text", "text": DATA_LABEL} and len(res["content"]) == 2
         blob = res["content"][1]["text"] + json.dumps(res["structuredContent"], ensure_ascii=False)
-        for ch in (tag[0], "\U000E0041", "​", "‮", "﻿", "⁠", "⁦", "⁩"):
+        for ch in (tag[0], "\U000E0041", ZWSP, RLO, BOM, WJ, LRI, PDI):
             assert ch not in blob
     segs = data(results[0])["segments"]
     assert segs[0]["text"] == "hello world ok"
-    assert segs[1]["text"] == zwnj and "‌" in segs[1]["text"]  # ZWNJ kept
-    assert segs[2]["text"] == "ltr‎word‏‍"  # LRM, RLM, ZWJ kept
+    assert segs[1]["text"] == zwnj and ZWNJ in segs[1]["text"]  # ZWNJ kept
+    assert segs[2]["text"] == f"ltr{LRM}word{RLM}{ZWJ}"  # LRM, RLM, ZWJ kept
     assert data(results[1])["notes"]["summary"] == {"en": "summary", "ar": zwnj}
     assert data(results[1])["meeting"]["title"] == "Title Smuggle"
     assert data(results[0])["title"] == "Title Smuggle"
@@ -829,9 +839,10 @@ def test_straße_query_finds_Straße(on, store):
         assert any(r.get("text") == "Wir wohnen in der Straße hier" for r in found), q
 
 
-STRIPPED = ["\U000E0100", "\U000E01EF", "᠎", "ᅟ", "ᅠ", "ㅤ", "ﾠ", "­", "͏",
-            "​", "⁠", "﻿", "‮", "⁦", "\U000E0041"]
-KEPT = ["️", "؜", "‌", "‍", "‎", "‏"]
+STRIPPED = ["\U000E0100", "\U000E01EF", "\N{MONGOLIAN VOWEL SEPARATOR}", "\N{HANGUL CHOSEONG FILLER}",
+            "\N{HANGUL JUNGSEONG FILLER}", "\N{HANGUL FILLER}", "\N{HALFWIDTH HANGUL FILLER}", "\N{SOFT HYPHEN}",
+            "\N{COMBINING GRAPHEME JOINER}", ZWSP, WJ, BOM, RLO, LRI, "\U000E0041"]
+KEPT = [VS16, ALM, ZWNJ, ZWJ, LRM, RLM]
 
 
 def test_more_invisible_characters_are_stripped_and_these_are_kept(on, store):
@@ -860,7 +871,7 @@ def test_every_invisible_character_starts_with_a_byte_the_sql_prefilter_looks_fo
 
 
 def test_a_stored_word_with_an_invisible_character_inside_is_found_by_the_plain_word(on, store):
-    _add_meeting(store, "z1", "Zero​width title", "ready", ["the Inv​isible word", "مس​ؤول هنا"])
+    _add_meeting(store, "z1", f"Zero{ZWSP}width title", "ready", [f"the Inv{ZWSP}isible word", f"مس{ZWSP}ؤول هنا"])
     srv = new_server()
     en = data(call(srv, "search_transcripts", query="invisible"))["results"]
     assert any(r["match"] == "transcript" and r["text"] == "the Invisible word" for r in en)
@@ -884,7 +895,6 @@ def test_fixture_pins_the_default_config_path_inside_the_test_folder(data_dir, m
 
 def test_meetings_still_being_recorded_are_hidden(on, store):
     _add_meeting(store, "r1", "Live now", "recording", ["secretlive words here"])
-    _add_meeting(store, "r2", "On hold", "paused", ["secretlive paused words"])
     srv = new_server()
     d = data(call(srv, "list_meetings"))
     assert d["total"] == 3 and {m["id"] for m in d["meetings"]} == {"m1", "m2", "m4"}
@@ -892,9 +902,176 @@ def test_meetings_still_being_recorded_are_hidden(on, store):
     assert data(call(srv, "search_transcripts", query="Live now"))["results"] == []
     assert data(call(srv, "search_transcripts", query="مرحبا ثم Live"))["results"] == []  # non-ASCII path too
     for name in ("get_meeting", "get_transcript"):
-        for mid in ("r1", "r2"):
+        for mid in ("r1", "m3"):  # m3 is the seeded recording
             r = call(srv, name, meeting_id=mid)
             assert r["isError"] is True and "still being recorded" in text_of(r)
-            assert "secretlive" not in text_of(r) and "Live now" not in text_of(r)
+            assert "secretlive" not in text_of(r) and "Live now" not in text_of(r) and TITLE_LIVE not in text_of(r)
     store.update_meeting("r1", status="ready")  # once it ends it shows up
     assert data(call(srv, "get_meeting", meeting_id="r1"))["meeting"]["title"] == "Live now"
+    for status in ("processing", "failed"):  # the other statuses the app stores are listed
+        store.update_meeting("r1", status=status)
+        assert data(call(srv, "get_meeting", meeting_id="r1"))["meeting"]["status"] == status
+        assert "r1" in {m["id"] for m in data(call(srv, "list_meetings"))["meetings"]}
+
+
+# ---------------------------------------------------------------------------------------------- 11. round 5 fixes
+def test_restart_argv_keeps_the_safe_path_flag(monkeypatch):
+    """R5-1: the macOS restart must not lose `-P` (no working folder on sys.path)."""
+    from modwen.cli import _restart_argv
+
+    monkeypatch.setattr(sys, "argv", ["modwen", "--config", "c.yaml", "mcp"])
+    assert _restart_argv(True) == [sys.executable, "-P", "-m", "modwen", "--config", "c.yaml", "mcp"]
+    assert _restart_argv(False) == [sys.executable, "-m", "modwen", "--config", "c.yaml", "mcp"]
+
+
+def test_readonly_uri_opens_a_database_in_an_awkward_folder(data_dir):
+    """R5-2: space, #, % and Arabic letters (and ? where the OS allows it) in the folder name."""
+    from modwen.mcp_server import _readonly_uri, open_readonly
+
+    folder = data_dir / ("my data #1 100% سلام é" + ("" if os.name == "nt" else " what?"))
+    folder.mkdir()
+    db = folder / "mod wen.db"
+    writer = sqlite3.connect(db)
+    writer.execute("CREATE TABLE t (a)")
+    writer.execute("INSERT INTO t VALUES (1)")
+    writer.commit()
+    writer.close()
+    uri = _readonly_uri(db)
+    assert uri.endswith("?mode=ro") and uri.count("?") == 1 and "#" not in uri and " " not in uri
+    assert uri == db.resolve().as_uri() + "?mode=ro"  # for a local path: what Path.as_uri() always gave
+    conn = open_readonly(db)
+    try:
+        assert conn.execute("SELECT a FROM t").fetchone()[0] == 1
+        with pytest.raises(sqlite3.Error):
+            conn.execute("INSERT INTO t VALUES (2)")
+    finally:
+        conn.close()
+
+
+def test_readonly_uri_for_a_network_share_is_accepted_by_sqlite():
+    """R5-2: Path.as_uri() gives file://server/share/x.db and SQLite answers "invalid uri authority"."""
+    from modwen.mcp_server import _readonly_uri
+
+    uri = _readonly_uri(Path("//no-such-host-zzz/share/my dir/x.db"))
+    assert uri.startswith("file:////no-such-host-zzz/share/my%20dir/x.db")
+    with pytest.raises(sqlite3.OperationalError) as err:  # nothing to open there, but the URI itself parses
+        sqlite3.connect(uri, uri=True, timeout=1).execute("SELECT 1 FROM sqlite_master")
+    assert "invalid uri authority" not in str(err.value) and "unable to open database file" in str(err.value)
+
+
+def test_cmd_mcp_hands_the_config_flag_to_the_helper(monkeypatch, data_dir):
+    """R5-3: `modwen --config X mcp` must read X, because the helper only reads MODWEN_CONFIG."""
+    import modwen.mcp_server as mcp_server
+    from modwen.cli import main
+
+    seen = []
+    monkeypatch.setattr(mcp_server, "main", lambda: seen.append(os.environ.get("MODWEN_CONFIG")) or 0)
+    monkeypatch.setenv("MODWEN_CONFIG", "from-the-environment.yaml")  # monkeypatch restores it afterwards
+    assert main(["mcp"]) == 0 and seen[-1] == "from-the-environment.yaml"  # no flag: left alone
+    assert main(["--config", "sub dir/app.yaml", "mcp"]) == 0
+    assert seen[-1] == str((data_dir / "sub dir" / "app.yaml").resolve())  # absolute: the helper has another cwd
+
+
+INVISIBLE_CODEPOINTS = sorted({0x00AD, 0x034F, 0x115F, 0x1160, 0x180E, 0x200B, 0x3164, 0xFEFF, 0xFFA0,
+                               *range(0x2060, 0x2065), *range(0x202A, 0x202F), *range(0x2066, 0x206A),
+                               *range(0xE0000, 0xE0080), *range(0xE0100, 0xE01F0)})
+
+
+def test_the_stripped_character_set_is_pinned():
+    """R5-4: the escapes in mcp_server.py stand for exactly these code points; ZWNJ, ZWJ, LRM, RLM, ALM, VS16 stay."""
+    from modwen.mcp_server import _INVISIBLE, _INVISIBLE_CHARS
+
+    assert sorted(_INVISIBLE_CHARS) == INVISIBLE_CODEPOINTS and len(INVISIBLE_CODEPOINTS) == 391
+    assert all(_INVISIBLE.sub("", chr(cp)) == "" for cp in INVISIBLE_CODEPOINTS)
+    for kept in (ZWNJ, ZWJ, LRM, RLM, ALM, VS16):
+        assert _INVISIBLE.sub("", kept) == kept and ord(kept) not in _INVISIBLE_CHARS
+
+
+def test_no_raw_invisible_character_in_the_source_files():
+    """R5-4: invisible and bidi characters are written as escapes, so a reviewer can see them."""
+    kept = (ZWNJ, ZWJ, LRM, RLM, ALM, VS16)
+    for path in (ROOT / "modwen" / "mcp_server.py", Path(__file__)):
+        text = path.read_text(encoding="utf-8")
+        bad = [hex(ord(c)) for c in text if ord(c) in INVISIBLE_CODEPOINTS or c in kept]
+        assert not bad, (path.name, bad)
+
+
+def _add_raw_notes(store, mid, version, data_text):
+    store._exec("INSERT INTO notes (id, meeting_id, version, data, generated_at) VALUES (?, ?, ?, ?, ?)",
+                (f"n-{mid}-{version}", mid, version, data_text, "2026-12-01T10:00:00+00:00"))
+
+
+def test_list_meetings_counts_zero_for_notes_that_are_not_usable(on, store):
+    """R5-6: a meeting with broken notes still lists, with 0 action items, and the others keep their count."""
+    for i, notes in enumerate(["{not json at all", '{"action_items": "three"}', '{"action_items": {"a": 1}}',
+                               '{"action_items": null}', "[1, 2, 3]", "null", '"text"', "{}"]):
+        _add_meeting(store, f"bad{i}", f"Broken notes {i}", "ready", ["words"], started=f"2026-12-0{i + 1}T09:00:00+00:00")
+        _add_raw_notes(store, f"bad{i}", 1, notes)
+    _add_meeting(store, "mix", "Latest wins", "ready", ["words"], started="2026-12-09T09:00:00+00:00")
+    _add_raw_notes(store, "mix", 1, '{"action_items": [1, 2, 3]}')
+    _add_raw_notes(store, "mix", 2, "{broken")  # the newest version is the one that counts
+    _add_meeting(store, "mix2", "Latest wins again", "ready", ["words"], started="2026-12-10T09:00:00+00:00")
+    _add_raw_notes(store, "mix2", 1, "{broken")
+    _add_raw_notes(store, "mix2", 2, '{"action_items": [{"task": "a"}, 5, "x"]}')
+    srv = new_server()
+    counts = {m["id"]: m["action_item_count"] for m in data(call(srv, "list_meetings", limit=200))["meetings"]}
+    assert counts["m1"] == 2 and counts["m2"] == 0 and counts["mix"] == 0 and counts["mix2"] == 3
+    assert all(counts[f"bad{i}"] == 0 for i in range(8))
+    one = data(call(srv, "get_meeting", meeting_id="bad0"))  # the single-meeting path agrees
+    assert one["meeting"]["action_item_count"] == 0 and one["notes"] is None
+    assert data(call(srv, "get_meeting", meeting_id="mix2"))["meeting"]["action_item_count"] == 3
+
+
+def test_list_meetings_runs_a_constant_number_of_statements(on, store, monkeypatch):
+    """R5-6: three grouped queries for the page, not three per meeting."""
+    import modwen.mcp_server as mcp_server
+
+    for i in range(50):
+        _add_meeting(store, f"p{i:02d}", f"Page meeting {i}", "ready", ["a", "b"],
+                     started=f"2026-12-01T09:{i:02d}:00+00:00")
+        store.replace_speakers(f"p{i:02d}", [{"id": "s1", "label": "S0", "display_name": "X", "is_self": 0}])
+    statements: list[str] = []
+    real = mcp_server.open_readonly
+
+    def traced(path):
+        conn = real(path)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(mcp_server, "open_readonly", traced)
+    srv = new_server()
+    big = data(call(srv, "list_meetings", limit=50))
+    n_big, statements[:] = len(statements), []
+    small = data(call(srv, "list_meetings", limit=1))
+    n_small = len(statements)
+    assert len(big["meetings"]) == 50 and len(small["meetings"]) == 1 and big["total"] == 53
+    assert n_big == n_small <= 12, (n_big, n_small)
+    assert big["meetings"][0]["speaker_count"] == 1 and big["meetings"][0]["languages"] == ["en"]
+
+
+def _yaml_switch(value_text: str | None) -> str:
+    return "app:\n  hotkey: x\n" + ("" if value_text is None else f"  ai_apps_access: {value_text}\n")
+
+
+@pytest.mark.parametrize("text,on_", [("true", True), ("false", False), ("1", True), ("0", False), ("'true'", True),
+                                      ("'yes'", True), ("'on'", True), ("'false'", False), ("'banana'", False),
+                                      ("[]", False), ("{}", False), ("null", False), ("2", False), ("''", False),
+                                      (None, False)])
+def test_the_switch_is_read_the_way_the_app_reads_it(cfg, store, text, on_):
+    """R5-9: whatever the app's Config shows as on in Settings, the helper must treat as on (and nothing more)."""
+    from modwen.config import Config
+    from modwen.mcp_server import _read_settings
+
+    Path(cfg.loaded_from).write_text(_yaml_switch(text), encoding="utf-8")
+    raw = yaml.safe_load(_yaml_switch(text))
+    try:
+        app_says = Config.model_validate(raw).app.ai_apps_access
+    except Exception:  # a value the app itself rejects: Settings cannot show it on
+        app_says = False
+    assert app_says is on_
+    assert _read_settings()[0] is on_
+    result = call(new_server(), "list_meetings")
+    if on_:
+        assert data(result)["total"] == 3
+    else:
+        _assert_refused(result)
