@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 import threading
+from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
@@ -21,6 +22,7 @@ EDITABLE = {
     "stt.meeting_language", "stt.glossary", "stt.live.provider", "stt.live.model", "stt.final.model",
     "capture.mic_device", "capture.system_backend", "capture.system_device",
     "notify.desktop", "notify.sound", "llm.managed.autostart", "app.lan_access", "app.check_updates",
+    "app.ai_apps_access",
     "diarization.remember_my_voice",
     "privacy.retention.audio_days", "privacy.retention.transcript_days", "privacy.retention.notes_days",
 }
@@ -54,6 +56,19 @@ class Person(BaseModel):
     display_name: str
     display_name_ar: str | None = None
     email: str | None = None
+
+
+def ai_apps_command(python: str, env: dict[str, str], windows: bool) -> str:
+    """One line that starts the MCP helper with the same data folder and config as this app."""
+    if windows:  # PowerShell: single quotes, doubled inside
+        # PowerShell also treats the curly single quotes U+2018-201B as quotes, so double those too
+        q = lambda v: "'" + re.sub("(['‘’‚‛])", r"\1\1", v) + "'"  # noqa: E731
+        sets = "".join(f"$env:{k}={q(v)}; " for k, v in env.items())
+        return f"{sets}& {q(python)} -P -m modwen mcp"
+    import shlex
+
+    sets = "".join(f"{k}={shlex.quote(v)} " for k, v in env.items())
+    return f"{sets}{shlex.quote(python)} -P -m modwen mcp"  # -P: never import from the app's working folder
 
 
 def _get(cfg, path: str):
@@ -230,6 +245,30 @@ def register(app: FastAPI, s) -> None:  # noqa: C901 - a flat list of small rout
     def get_settings():
         return {"settings": {k: _get(s.cfg, k) for k in sorted(EDITABLE)}, "config_path": s.cfg.loaded_from,
                 "setup_complete": s.cfg.app.setup_complete}
+
+    @app.get("/api/ai-apps")
+    def ai_apps():
+        """What Settings -> AI apps shows: the switch and the exact command for this install. The env is an
+        allowlist: the session token and everything else stay out."""
+        import os
+        import sys
+
+        from modwen.config import default_config_path
+
+        # Absolute: the assistant app starts the helper from some other working folder.
+        raw_config = s.cfg.loaded_from or os.environ.get("MODWEN_CONFIG") or str(default_config_path())
+        config_path = str(Path(raw_config).expanduser().resolve())
+        env = {"MODWEN_DATA_DIR": str(Path(s.cfg.data_dir).expanduser().resolve()), "MODWEN_CONFIG": config_path}
+        for k in ("PYTHONPATH", "PYTHONPYCACHEPREFIX"):
+            if os.environ.get(k):
+                env[k] = os.environ[k]
+        windows = sys.platform == "win32"
+        server = {"command": sys.executable, "args": ["-P", "-m", "modwen", "mcp"], "env": env}
+        return {"enabled": bool(s.cfg.app.ai_apps_access),
+                "command": ai_apps_command(sys.executable, env, windows),
+                "command_shell": "powershell" if windows else "sh",
+                "client_config": {"mcpServers": {"modwen": server}},
+                "python": sys.executable, "config_path": config_path, "data_dir": env["MODWEN_DATA_DIR"]}
 
     @app.put("/api/settings")
     def put_settings(patch: dict[str, Any]):

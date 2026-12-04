@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useState } from "react";
-import { api, setup, SetupStatus } from "../api";
+import { AIApps as AIAppsInfo, api, setup, SetupStatus } from "../api";
 import type { Ctx } from "../App";
 import { I } from "../components/icons";
 import JobProgress, { useJob } from "../components/JobProgress";
@@ -7,11 +7,12 @@ import { useServerEvents } from "../events";
 import { desktop, UpdateInfo } from "../desktop";
 import { Key, useI18n } from "../i18n";
 
-type Tab = "general" | "audio" | "transcription" | "ai" | "notifications" | "privacy" | "about";
+type Tab = "general" | "audio" | "transcription" | "ai" | "notifications" | "privacy" | "aiapps" | "about";
 const TABS: [Tab, string, string, (p: { size?: number }) => JSX.Element][] = [
   ["general", "General", "عام", I.settings], ["audio", "Audio", "الصوت", I.record],
   ["transcription", "Transcription", "التفريغ", I.live], ["ai", "AI model", "نموذج الذكاء الاصطناعي", I.chip],
   ["notifications", "Notifications", "الإشعارات", I.bell], ["privacy", "Privacy", "الخصوصية", I.privacy],
+  ["aiapps", "AI apps", "تطبيقات الذكاء الاصطناعي", I.network],
   ["about", "About", "حول", I.info]];
 
 type Profiles = Awaited<ReturnType<typeof api.profiles>>;
@@ -65,6 +66,7 @@ export default function Settings({ ctx }: { ctx: Ctx }) {
           {tab === "ai" && <AIModel ctx={ctx} st={st} reload={reload} />}
           {tab === "notifications" && <Notifications settings={settings} save={save} />}
           {tab === "privacy" && <Privacy settings={settings} save={save} />}
+          {tab === "aiapps" && <AIApps ctx={ctx} settings={settings} save={save} />}
           {tab === "about" && <About st={st} ctx={ctx} />}
         </>
       )}
@@ -517,6 +519,84 @@ function Privacy({ settings, save }: SP) {
       <Section title={tr("Local only, always", "محلي فقط، دائماً")}>
         <ul className="promise">{points.map(([icon, text], i) => <li key={i}><span className="pi">{icon}</span><span>{text}</span></li>)}</ul>
       </Section>
+    </div>
+  );
+}
+
+function AIApps({ ctx, settings, save }: SP & { ctx: Ctx }) {
+  const { tr } = useI18n();
+  const [info, setInfo] = useState<AIAppsInfo | null>(null);
+  const load = () => setup.aiApps().then(setInfo).catch((e) => ctx.fail(e));
+  useEffect(() => {
+    load();
+  }, []);
+  const warning = tr(
+    "When this is on, an AI app you connect can read your meetings, notes and transcripts. It cannot change or delete anything. The AI app may send what it reads to its own online model under that app's privacy terms, so this text can leave this computer. Modwen itself still sends nothing. Turning this off stops any further reading; what the app already read stays with it. Anything said in a meeting reaches the AI app as text, so someone in a meeting could try to steer the app through what they say; watch what it does with its other tools.",
+    "عند التفعيل، يستطيع تطبيق الذكاء الاصطناعي الذي تربطه قراءة اجتماعاتك وملاحظاتك ونصوصها. لا يستطيع تعديل أو حذف أي شيء. قد يرسل التطبيق ما يقرؤه إلى نموذجه على الإنترنت حسب شروط خصوصيته، أي قد يغادر هذا النص جهازك. مُدوَّن نفسه لا يرسل شيئاً. إيقاف هذا الخيار يمنع أي قراءة جديدة؛ وما قرأه التطبيق سابقاً يبقى عنده. كل ما يُقال في الاجتماع يصل إلى التطبيق كنص، لذا قد يحاول أحد المشاركين توجيه التطبيق عبر كلامه؛ انتبه لما يفعله التطبيق بأدواته الأخرى.");
+  const on = Boolean(settings["app.ai_apps_access"]);
+  const [asking, setAsking] = useState(false);
+  const apply = async (want: boolean) => {
+    setAsking(false);
+    await save({ "app.ai_apps_access": want });
+    load();
+  };
+  const toggle = (want: boolean) => {
+    if (want) setAsking(true);
+    else apply(false);
+  };
+  const json = info ? JSON.stringify(info.client_config, null, 2) : "";
+  const copy = async (text: string, msg: string) => {
+    try {
+      if (!navigator.clipboard) throw new Error("no clipboard");
+      await navigator.clipboard.writeText(text);
+      ctx.toast(msg);
+    } catch {
+      ctx.toast(tr("Couldn't copy. Select the text and copy it by hand.", "تعذّر النسخ. حدّد النص وانسخه يدوياً."));
+    }
+  };
+  return (
+    <div className="set-stack">
+      <Section title={tr("AI apps", "تطبيقات الذكاء الاصطناعي")}
+        hint={tr("Let an assistant app on this computer, such as Claude Desktop or Cursor, read your meetings through a local helper.",
+          "اسمح لتطبيق مساعد على هذا الجهاز، مثل Claude Desktop أو Cursor، بقراءة اجتماعاتك عبر برنامج مساعد محلي.")}>
+        <div className="banner warn" style={{ marginBottom: 10 }}><I.warn />{warning}</div>
+        <label className="check"><input type="checkbox" checked={on} onChange={(e) => toggle(e.target.checked)} />
+          <I.network size={15} />{tr("Allow AI apps to read my meetings (read-only)", "اسمح لتطبيقات الذكاء الاصطناعي بقراءة اجتماعاتي (قراءة فقط)")}</label>
+        {asking && !on && (
+          <div className="banner warn" role="alertdialog" style={{ marginTop: 10, flexDirection: "column", alignItems: "flex-start", gap: 10 }}>
+            <div><I.warn />{tr("Turn on read access for AI apps? Read the warning above first.",
+              "هل تريد تفعيل وصول تطبيقات الذكاء الاصطناعي للقراءة؟ اقرأ التحذير أعلاه أولاً.")}</div>
+            <div style={{ display: "flex", gap: 8 }}>
+              <button className="btn primary sm" onClick={() => apply(true)}>{tr("Turn on", "تفعيل")}</button>
+              <button className="btn sm" onClick={() => setAsking(false)}>{tr("Cancel", "إلغاء")}</button>
+            </div>
+          </div>
+        )}
+      </Section>
+      {info && (
+        <Section title={tr("Connect an app", "اربط تطبيقاً")}>
+          <ol style={{ margin: "0 0 10px", paddingInlineStart: 20, lineHeight: 1.7 }}>
+            <li>{tr("In Claude Desktop open Settings → Developer → Edit Config.", "في Claude Desktop افتح الإعدادات ← المطوّر ← تعديل الإعداد (Edit Config).")}</li>
+            <li>{tr("Paste the JSON below into claude_desktop_config.json (merge it into mcpServers if you already have other servers).",
+              "الصق JSON أدناه في الملف claude_desktop_config.json (ادمجه داخل mcpServers إن كانت لديك خوادم أخرى).")}</li>
+            <li>{tr("Restart Claude Desktop, then ask it about your meetings.", "أعد تشغيل Claude Desktop ثم اسأله عن اجتماعاتك.")}</li>
+          </ol>
+          <p className="faint" style={{ fontSize: 12.5, margin: "0 0 10px" }}>{tr(
+            "Cursor and other apps take the same command and settings in their MCP settings.",
+            "Cursor وغيره من التطبيقات يقبلون الأمر والإعدادات نفسها في إعدادات MCP لديهم.")}</p>
+          {!info.enabled && <p className="faint" style={{ fontSize: 12.5, margin: "0 0 10px" }}>{tr(
+            "The helper answers only while the switch above is on.", "لا يجيب البرنامج المساعد إلا والخيار أعلاه مفعّل.")}</p>}
+          <div className="codeblock" dir="ltr" style={{ whiteSpace: "pre-wrap" }}>{json}</div>
+          <button className="btn sm" style={{ marginTop: 8 }} onClick={() => copy(json, tr("JSON copied", "تم نسخ JSON"))}>
+            <I.copy size={14} />{tr("Copy JSON", "انسخ JSON")}</button>
+          <p className="faint" style={{ fontSize: 12.5, margin: "14px 0 6px" }}>{info.command_shell === "powershell"
+            ? tr("To test it in PowerShell.", "لتجربته في PowerShell.")
+            : tr("To test it in a terminal.", "لتجربته في الطرفية.")}</p>
+          <div className="codeblock" dir="ltr">{info.command}</div>
+          <button className="btn sm" style={{ marginTop: 8 }} onClick={() => copy(info.command, tr("Command copied", "تم نسخ الأمر"))}>
+            <I.copy size={14} />{tr("Copy command", "انسخ الأمر")}</button>
+        </Section>
+      )}
     </div>
   );
 }

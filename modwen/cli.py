@@ -501,6 +501,13 @@ def cmd_llm(args) -> int:
     return 0
 
 
+def cmd_mcp(args) -> int:
+    """Read-only MCP server on stdin/stdout for AI apps. No config load, no log file: see modwen/mcp_server.py."""
+    from modwen.mcp_server import main as mcp_main
+
+    return mcp_main()
+
+
 def cmd_init_config(args) -> int:
     from modwen.config import Config
 
@@ -593,6 +600,9 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("action", choices=["set", "delete", "check"])
     sp.add_argument("name", help="e.g. huggingface")
     sp.set_defaults(func=cmd_secret)
+
+    sp = sub.add_parser("mcp", help="read-only MCP server on stdin/stdout, started by an AI app (Claude Desktop...)")
+    sp.set_defaults(func=cmd_mcp)
 
     sp = sub.add_parser("init-config", help="write a config.yaml with all defaults")
     sp.add_argument("--path")

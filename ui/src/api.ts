@@ -175,7 +175,14 @@ export type PersonT = { id: string; display_name: string; display_name_ar: strin
   is_self: number; consent_at: string | null;
   voice: { samples: number; seconds: number; kinds: Record<string, number> } | null };
 
+export type AIApps = {
+  enabled: boolean; command: string; command_shell: "powershell" | "sh";
+  client_config: { mcpServers: { modwen: { command: string; args: string[]; env: Record<string, string> } } };
+  python: string; config_path: string; data_dir: string;
+};
+
 export const setup = {
+  aiApps: () => req<AIApps>("GET", "/api/ai-apps"),
   status: () => req<SetupStatus>("GET", "/api/setup/status"),
   jobs: () => req<{ jobs: Job[] }>("GET", "/api/jobs"),
   downloadWhisper: () => req<{ job: Job | null; message?: string }>("POST", "/api/setup/whisper/download"),

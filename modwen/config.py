@@ -46,6 +46,8 @@ class AppConfig(BaseModel):
     # Desktop app: look for a new version on GitHub Releases at start and every 6 h (sends nothing but the
     # request itself; see docs/planning/04-desktop-updates.md). Off: only "Check now" in Settings.
     check_updates: bool = True
+    # Opt-in: let AI apps (Claude Desktop, Cursor...) read meetings through the read-only `modwen mcp` helper.
+    ai_apps_access: bool = False
 
     @field_validator("ui_host")
     @classmethod
