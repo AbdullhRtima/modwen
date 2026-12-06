@@ -1156,3 +1156,263 @@ def test_the_switch_is_read_the_way_the_app_reads_it(cfg, store, text, on_):
         assert data(result)["total"] == 3
     else:
         _assert_refused(result)
+
+
+# ---------------------------------------------------------------------------------------------- 10. presence
+def _presence(data_dir):
+    from modwen.ai_apps_presence import Presence
+
+    return Presence(data_dir)
+
+
+def _pfile(data_dir) -> Path:
+    return data_dir / "ai_apps" / f"{os.getpid()}.json"
+
+
+def _pdata(data_dir) -> dict:
+    return json.loads(_pfile(data_dir).read_text(encoding="utf-8"))
+
+
+def _init(srv, info="__none__", id=1):
+    params = {"protocolVersion": "2025-11-25"}
+    if info != "__none__":
+        params["clientInfo"] = info
+    return rpc(srv, "initialize", params, id=id)
+
+
+def test_initialize_writes_the_presence_file(on, data_dir):
+    from modwen.mcp_server import McpServer
+
+    srv = McpServer(_presence(data_dir))
+    _init(srv, {"name": "claude-ai", "title": "Claude  Desktop", "version": "1.2"})
+    d = _pdata(data_dir)
+    assert d["client"] == "claude-ai" and d["title"] == "Claude Desktop" and d["version"] == "1.2"
+    assert d["calls"] == 0 and d["last_call_at"] is None and d["pid"] == os.getpid()
+    assert d["connected_at"].endswith("Z") and len(d["connected_at"]) == 20
+    raw = _pfile(data_dir).read_text(encoding="utf-8")
+    for leak in (TITLE_1, AR_LINE, EMAIL, "Thursday"):
+        assert leak not in raw
+    assert sorted(p.name for p in (data_dir / "ai_apps").iterdir()) == [f"{os.getpid()}.json"]
+
+
+def test_hostile_client_info_is_cleaned(on, data_dir):
+    from modwen.mcp_server import McpServer
+
+    srv = McpServer(_presence(data_dir))
+    tag = "\U000E0041"
+    _init(srv, {"name": "x" * 500, "title": f"a{ZWSP}b{RLO}c{tag}d\x00e\x07f\n\tg   h", "version": 5})
+    d = _pdata(data_dir)
+    assert d["client"] == "x" * 60
+    assert d["title"] == "abcdef g h"
+    assert d["version"] == ""
+    for bad in (ZWSP, RLO, tag, "\x00", "\x07", "\n"):
+        assert bad not in _pfile(data_dir).read_text(encoding="utf-8").replace("\\n", "")
+    for info in ({"name": None, "title": ["x"], "version": {"a": 1}}, "text", 7, ["x"], None):
+        _init(srv, info)
+        d = _pdata(data_dir)
+        assert d["client"] == d["title"] == d["version"] == ""
+
+
+def test_tool_calls_are_counted_and_nothing_else_is_stored(on, data_dir):
+    from modwen.mcp_server import McpServer
+
+    srv = McpServer(_presence(data_dir))
+    _init(srv, {"name": "c"})
+    assert call(srv, "list_meetings")["isError"] is False  # switch on
+    assert _pdata(data_dir)["calls"] == 1 and _pdata(data_dir)["last_call_at"].endswith("Z")
+    assert "error" in rpc(srv, "tools/call", {"name": "secret_tool_name", "arguments": {"query": "zzqq"}})
+    write_config(on, False)
+    assert call(srv, "search_transcripts", query="needle-query-xyz")["isError"] is True  # switch off
+    d = _pdata(data_dir)
+    assert d["calls"] == 3
+    raw = _pfile(data_dir).read_text(encoding="utf-8")
+    for leak in ("list_meetings", "search_transcripts", "secret_tool_name", "needle-query-xyz", "zzqq"):
+        assert leak not in raw
+    assert set(d) == {"client", "title", "version", "connected_at", "last_call_at", "calls", "pid"}
+
+
+def test_a_client_that_never_initializes_still_shows_up(on, data_dir):
+    from modwen.mcp_server import McpServer
+
+    srv = McpServer(_presence(data_dir))
+    assert not (data_dir / "ai_apps").exists()
+    rpc(srv, "tools/list", {"_meta": MODERN})
+    d = _pdata(data_dir)
+    assert d["client"] == d["title"] == d["version"] == "" and d["calls"] == 0
+
+
+def _session(srv):
+    return [_init(srv, {"name": "c"}), rpc(srv, "tools/list", id=2), rpc(srv, "ping", id=3),
+            rpc(srv, "tools/call", {"name": "list_meetings", "arguments": {}}, id=4),
+            rpc(srv, "tools/call", {"name": "nope"}, id=5)]
+
+
+def test_replies_are_identical_when_presence_cannot_write(on, data_dir):
+    from modwen.ai_apps_presence import Presence
+    from modwen.mcp_server import McpServer
+
+    plain = json.dumps(_session(McpServer()), sort_keys=True)
+    # the data folder does not exist
+    gone = data_dir / "not-there"
+    assert json.dumps(_session(McpServer(Presence(gone))), sort_keys=True) == plain
+    assert not gone.exists()
+    # a file named ai_apps is in the way
+    (data_dir / "ai_apps").write_text("x", encoding="utf-8")
+    assert json.dumps(_session(McpServer(Presence(data_dir))), sort_keys=True) == plain
+    assert (data_dir / "ai_apps").read_text(encoding="utf-8") == "x"
+    # the folder callable itself fails
+    def boom():
+        raise RuntimeError("no")
+
+    assert json.dumps(_session(McpServer(Presence(boom))), sort_keys=True) == plain
+
+
+def test_close_removes_the_file_and_is_idempotent(on, data_dir):
+    p = _presence(data_dir)
+    p.start()
+    p.hello({"name": "c"})
+    assert _pfile(data_dir).is_file()
+    p.close()
+    p.close()
+    assert not _pfile(data_dir).exists()
+    p.hello({"name": "again"})  # closed: stays gone
+    p.called()
+    assert not _pfile(data_dir).exists()
+
+
+def test_heartbeat_refreshes_the_file_and_restores_a_deleted_one(on, data_dir):
+    p = _presence(data_dir)
+    p.hello({"name": "c"})
+    f = _pfile(data_dir)
+    os.utime(f, (1, 1))
+    p._beat()
+    assert f.stat().st_mtime > 1000
+    f.unlink()
+    p._beat()
+    assert f.is_file()
+    p.close()
+
+
+def _put(data_dir, name, obj, age=0.0, raw=None):
+    d = data_dir / "ai_apps"
+    d.mkdir(exist_ok=True)
+    f = d / name
+    f.write_text(raw if raw is not None else json.dumps(obj), encoding="utf-8")
+    if age:
+        t = f.stat().st_mtime - age
+        os.utime(f, (t, t))
+    return f
+
+
+def test_live_clients_lists_fresh_files_with_friendly_names(data_dir):
+    from modwen.ai_apps_presence import live_clients
+
+    assert live_clients(data_dir) == []  # no folder
+    _put(data_dir, "1.json", {"client": "claude-ai", "title": "", "connected_at": "2026-12-01T10:00:00Z",
+                              "last_call_at": "2026-12-01T10:05:00Z", "calls": 3})
+    _put(data_dir, "2.json", {"client": "claude-ai", "title": "My Title", "connected_at": "2026-12-01T09:00:00Z",
+                              "last_call_at": None, "calls": 0})
+    _put(data_dir, "3.json", {"client": "claude-code", "connected_at": "2026-12-01T11:00:00Z"})
+    _put(data_dir, "4.json", {"client": "weird-app", "connected_at": "2026-12-01T12:00:00Z"})
+    _put(data_dir, "5.json", {"connected_at": "2026-12-01T13:00:00Z"})
+    got = live_clients(data_dir)
+    assert [c["name"] for c in got] == ["My Title", "Claude Desktop", "Claude Code", "weird-app", ""]
+    assert got[1] == {"name": "Claude Desktop", "connected_at": "2026-12-01T10:00:00Z",
+                      "last_call_at": "2026-12-01T10:05:00Z", "calls": 3}
+    assert got[0]["last_call_at"] is None
+
+
+def test_live_clients_ignores_old_files_and_deletes_very_old_ones(data_dir):
+    from modwen.ai_apps_presence import live_clients
+
+    _put(data_dir, "a.json", {"client": "claude-ai"}, age=59)
+    _put(data_dir, "b.json", {"client": "claude-ai"}, age=61)
+    old = _put(data_dir, "c.json", {"client": "claude-ai"}, age=3601)
+    assert len(live_clients(data_dir)) == 1
+    assert (data_dir / "ai_apps" / "b.json").exists() and not old.exists()
+    assert live_clients(data_dir, now=os.path.getmtime(data_dir / "ai_apps" / "a.json") + 120) == []
+
+
+def test_live_clients_trusts_nothing(data_dir):
+    from modwen.ai_apps_presence import live_clients
+
+    _put(data_dir, "garbage.json", None, raw="{not json")
+    _put(data_dir, "list.json", ["a"])
+    _put(data_dir, "big.json", None, raw=json.dumps({"client": "claude-ai", "pad": "x" * 5000}))
+    _put(data_dir, "ignored.txt", {"client": "claude-ai"})
+    _put(data_dir, "types.json", {"client": 5, "title": ["x"], "connected_at": 7, "last_call_at": {"a": 1},
+                                  "calls": "9"})
+    _put(data_dir, "bool.json", {"client": "c", "calls": True})
+    _put(data_dir, "neg.json", {"client": "d", "calls": -4})
+    _put(data_dir, "long.json", {"client": "e" * 500, "connected_at": "z" * 41, "last_call_at": "y" * 41,
+                                 "calls": 2})
+    _put(data_dir, "inv.json", {"client": "f" + ZWSP + RLO + "g\x00", "title": "\n"})
+    got = {c["name"]: c for c in live_clients(data_dir)}
+    assert sorted(got) == ["", "c", "d", "e" * 60, "fg"]
+    assert got["c"]["calls"] == 0 and got["d"]["calls"] == 0
+    assert got["e" * 60] == {"name": "e" * 60, "connected_at": "", "last_call_at": None, "calls": 2}
+    assert all(c["last_call_at"] is None or isinstance(c["last_call_at"], str) for c in got.values())
+
+
+def test_live_clients_lists_at_most_fifty(data_dir):
+    from modwen.ai_apps_presence import live_clients
+
+    for i in range(80):
+        _put(data_dir, f"{i}.json", {"client": "claude-ai"})
+    assert len(live_clients(data_dir)) == 50
+
+
+def test_ai_apps_api_lists_connected_clients(cfg, data_dir):
+    from modwen.mcp_server import McpServer
+
+    s, c = _client(cfg)
+    assert c.get("/api/ai-apps").json()["clients"] == []
+    srv = McpServer(_presence(Path(c.get("/api/ai-apps").json()["data_dir"])))
+    _init(srv, {"name": "claude-ai"})
+    r = c.get("/api/ai-apps").json()
+    assert [x["name"] for x in r["clients"]] == ["Claude Desktop"]
+    assert set(r["clients"][0]) == {"name", "connected_at", "last_call_at", "calls"}
+
+
+def _helper_env(cfg, data_dir):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("MODWEN_")}
+    env.update({"MODWEN_DATA_DIR": str(data_dir), "MODWEN_CONFIG": str(cfg.loaded_from),
+                "MODWEN_KEYSTORE": "file", "PYTHONPATH": str(ROOT)})
+    return env
+
+
+def test_real_subprocess_presence_lifecycle(on, data_dir):
+    from modwen.ai_apps_presence import live_clients
+
+    cwd = data_dir / "cwd with space"
+    cwd.mkdir(exist_ok=True)
+    before = {p.relative_to(data_dir).as_posix() for p in data_dir.rglob("*")}
+    p = subprocess.Popen([sys.executable, "-P", "-m", "modwen", "mcp"], stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd, env=_helper_env(on, data_dir))
+    try:
+        p.stdin.write(_msgs({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                             "params": {"protocolVersion": "2025-11-25",
+                                        "clientInfo": {"name": "claude-ai", "version": "1"}}})[0])
+        p.stdin.flush()
+        first = json.loads(p.stdout.readline().decode("utf-8"))
+        assert first["id"] == 1 and "result" in first
+        assert [c["name"] for c in live_clients(data_dir)] == ["Claude Desktop"]
+        p.stdin.write(_msgs({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                             "params": {"name": "list_meetings", "arguments": {}}})[0])
+        p.stdin.flush()
+        json.loads(p.stdout.readline().decode("utf-8"))
+        assert live_clients(data_dir)[0]["calls"] == 1
+        p.stdin.close()
+        rest = p.stdout.read()
+        assert p.wait(timeout=30) == 0
+    finally:
+        if p.poll() is None:
+            p.kill()
+        p.stdout.close()
+        p.stderr.close()
+    assert rest == b""  # nothing but JSON-RPC lines was ever on stdout (both lines parsed above)
+    assert live_clients(data_dir) == []
+    assert list((data_dir / "ai_apps").glob("*.json")) == []
+    after = {p_.relative_to(data_dir).as_posix() for p_ in data_dir.rglob("*")}
+    new = after - before
+    assert all(n.startswith("ai_apps") or n.endswith(("-shm", "-wal")) for n in new), new

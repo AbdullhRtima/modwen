@@ -12,6 +12,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import PlainTextResponse, Response
 from pydantic import BaseModel
 
+from modwen.ai_apps_presence import live_clients
 from modwen.egress import EgressBlocked, ensure_local
 
 log = logging.getLogger(__name__)
@@ -286,7 +287,8 @@ def register(app: FastAPI, s) -> None:  # noqa: C901 - a flat list of small rout
                 "claude_code_command": claude_code_add_command(sys.executable, env, windows),
                 "claude_code_remove": CLAUDE_CODE_REMOVE,
                 "client_config": {"mcpServers": {"modwen": server}},
-                "python": sys.executable, "config_path": config_path, "data_dir": env["MODWEN_DATA_DIR"]}
+                "python": sys.executable, "config_path": config_path, "data_dir": env["MODWEN_DATA_DIR"],
+                "clients": live_clients(env["MODWEN_DATA_DIR"])}
 
     @app.put("/api/settings")
     def put_settings(patch: dict[str, Any]):

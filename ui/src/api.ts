@@ -180,6 +180,7 @@ export type AIApps = {
   client_config: { mcpServers: { modwen: { command: string; args: string[]; env: Record<string, string> } } };
   python: string; config_path: string; data_dir: string;
   claude_code_command: string; claude_code_remove: string;
+  clients?: { name: string; connected_at: string; last_call_at: string | null; calls: number }[];
 };
 
 export const setup = {

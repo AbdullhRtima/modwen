@@ -5,6 +5,8 @@ Rules this file keeps:
 - Off by default. Every ``tools/call`` re-reads ``app.ai_apps_access`` from the config file (read the way the
   app reads it, so ``true``, ``1`` and ``"yes"`` all count as on), so turning the switch off in Settings takes
   effect on the next call, with no restart.
+- The helper's one and only write is its presence file, ``<data folder>/ai_apps/<pid>.json`` (client name, times
+  and a call count; see ``ai_apps_presence``). It never creates the data folder, and the database stays read-only.
 - The database is opened read-only for the length of one call. It never builds ``Store`` and never uses
   ``Config.data_dir`` / ``Config.db_path`` (they create folders and run the legacy-db migration).
 - Output is built from field allowlists. Audio, voiceprints, wrapped keys, emails, consent data, error text and
@@ -511,7 +513,11 @@ def run_tool(name: str, args: dict) -> dict:
 
 # ----------------------------------------------------------------------------------------------- protocol
 class McpServer:
-    """Stateless JSON-RPC handler. ``handle`` takes one message and returns the reply (None for notifications)."""
+    """JSON-RPC handler. ``handle`` takes one message and returns the reply (None for notifications). With a
+    ``presence`` (see ``ai_apps_presence``) it also tells the app that a client is connected; replies never change."""
+
+    def __init__(self, presence: Any = None):
+        self.presence = presence
 
     def handle_line(self, raw: bytes) -> dict | None:
         try:
@@ -540,6 +546,8 @@ class McpServer:
         log.debug("method %s", method if method in _METHODS else "unknown")
         if not has_id:
             return None  # notifications (initialized, cancelled, ...) get no reply
+        if self.presence is not None and method != "initialize":
+            self.presence.ensure()
         try:
             modern, err = self._modern(method, params)
             if err:
@@ -572,6 +580,8 @@ class McpServer:
 
     # --- methods
     def initialize(self, params: dict) -> dict:
+        if self.presence is not None:
+            self.presence.hello(params.get("clientInfo"))
         asked = params.get("protocolVersion")
         return {"protocolVersion": asked if asked in LEGACY_VERSIONS else LATEST, "capabilities": {"tools": {}},
                 "serverInfo": SERVER_INFO, "instructions": INSTRUCTIONS}
@@ -591,6 +601,8 @@ class McpServer:
         return out
 
     def tools_call(self, params: dict) -> dict:
+        if self.presence is not None:
+            self.presence.called()
         name = params.get("name")
         if not isinstance(name, str) or name not in TOOL_NAMES:
             raise ParamError("Unknown tool" + (f": {name}" if isinstance(name, str) and len(name) < 80 else ""))
@@ -624,9 +636,9 @@ def _reject_constant(name: str) -> Any:
 MAX_LINE = 4 * 1024 * 1024  # one JSON-RPC message; the biggest real one is a few hundred bytes
 
 
-def serve(inp: BinaryIO, out: BinaryIO) -> None:
+def serve(inp: BinaryIO, out: BinaryIO, presence: Any = None) -> None:
     """Read one JSON message per line until EOF; write one reply per request. Bytes only: no newline translation."""
-    srv = McpServer()
+    srv = McpServer(presence)
     while True:
         raw = inp.readline(MAX_LINE + 1)
         if not raw:
@@ -658,8 +670,14 @@ def main() -> int:
     stdin, stdout = sys.stdin.buffer, sys.stdout.buffer
     sys.stdout = sys.stderr  # a stray print() must never corrupt the protocol stream
     log.info("Modwen MCP helper %s started", __version__)
+    from modwen.ai_apps_presence import Presence
+
+    presence = Presence(lambda: _db_path(_read_settings()[1]).parent)
+    presence.start()
     try:
-        serve(stdin, stdout)
+        serve(stdin, stdout, presence)
     except KeyboardInterrupt:
         pass
+    finally:
+        presence.close()
     return 0

@@ -524,12 +524,24 @@ function Privacy({ settings, save }: SP) {
 }
 
 function AIApps({ ctx, settings, save }: SP & { ctx: Ctx }) {
-  const { tr } = useI18n();
+  const { tr, lang } = useI18n();
   const [info, setInfo] = useState<AIAppsInfo | null>(null);
   const load = () => setup.aiApps().then(setInfo).catch((e) => ctx.fail(e));
   useEffect(() => {
     load();
+    // Keep the connection status fresh; a failed poll stays silent.
+    const timer = setInterval(() => { setup.aiApps().then(setInfo).catch(() => {}); }, 4000);
+    return () => clearInterval(timer);
   }, []);
+  const ago = (iso: string): string => {
+    const ms = Date.now() - new Date(iso).getTime();
+    if (Number.isNaN(ms)) return "";
+    const min = Math.floor(Math.max(ms, 0) / 60000);
+    if (min < 1) return tr("just now", "الآن");
+    if (min < 60) return tr(`${min} min ago`, `قبل ${min} دقيقة`);
+    if (min < 1440) { const h = Math.floor(min / 60); return tr(`${h} h ago`, `قبل ${h} ساعة`); }
+    return new Date(iso).toLocaleDateString(lang === "ar" ? "ar" : undefined);
+  };
   const warningLead = tr("Before you turn this on", "قبل التفعيل");
   const warning = [
     tr("An AI app you connect can read your meetings, notes and transcripts. It cannot change or delete anything.",
@@ -562,15 +574,45 @@ function AIApps({ ctx, settings, save }: SP & { ctx: Ctx }) {
       ctx.toast(tr("Couldn't copy. Select the text and copy it by hand.", "تعذّر النسخ. حدّد النص وانسخه يدوياً."));
     }
   };
+  const clients = info?.clients ?? [];
+  const unknownApp = tr("an AI app", "تطبيق ذكاء اصطناعي");
+  const clientNames = Array.from(new Set(clients.map((c) => c.name || unknownApp))).join(tr(", ", "، "));
+  const lastCall = clients.reduce<string | null>((best, c) => {
+    if (!c.last_call_at || Number.isNaN(new Date(c.last_call_at).getTime())) return best;
+    return !best || new Date(c.last_call_at).getTime() > new Date(best).getTime() ? c.last_call_at : best;
+  }, null);
+  const lastAgo = lastCall ? ago(lastCall) : "";
+  let statusText: string;
+  if (on && clients.length > 0) {
+    statusText = tr(`Connected: ${clientNames}`, `متصل: ${clientNames}`)
+      + (lastAgo ? tr(` · last read ${lastAgo}`, ` · آخر قراءة ${lastAgo}`) : "");
+  } else if (on) {
+    statusText = tr("No app connected yet. This line updates by itself when one connects.",
+      "لا يوجد تطبيق متصل بعد. يتحدّث هذا السطر تلقائياً عند اتصال تطبيق.");
+  } else if (clients.length > 0) {
+    statusText = tr(`${clientNames} is connected, but access is off, so every question is refused.`,
+      `${clientNames} متصل، لكن الوصول متوقف، لذا يُرفض كل سؤال.`);
+  } else {
+    statusText = tr("Turn on the switch above first: until then the helper refuses every question.",
+      "فعّل الخيار أعلاه أولاً: إلى أن تفعله يرفض البرنامج المساعد كل سؤال.");
+  }
   const [app, setApp] = useState<"desktop" | "code" | "other">("desktop");
   const apps: ["desktop" | "code" | "other", string][] = [
-    ["desktop", "Claude Desktop"], ["code", "Claude Code"], ["other", tr("Cursor and other apps", "Cursor وتطبيقات أخرى")]];
+    ["desktop", "Claude Desktop"], ["code", "Claude Code"], ["other", tr("Other app", "تطبيق آخر")]];
+  const srv = info?.client_config.mcpServers.modwen;
+  const envText = srv ? Object.entries(srv.env ?? {}).map(([k, v]) => `${k}=${v}`).join("\n") : "";
+  const rows: [string, string, string][] = srv ? [
+    [tr("Name", "الاسم"), "modwen", "modwen"],
+    [tr("Command", "الأمر"), srv.command, srv.command],
+    [tr("Arguments", "المعاملات"), (srv.args ?? []).join(" "), (srv.args ?? []).join(" ")],
+    [tr("Environment variables", "متغيرات البيئة"), envText, envText],
+  ] : [];
   const stepsStyle = { margin: "0 0 10px", paddingInlineStart: 20, lineHeight: 1.7 };
   return (
     <div className="set-stack">
       <Section title={tr("AI apps", "تطبيقات الذكاء الاصطناعي")}
-        hint={tr("Let an assistant app on this computer, such as Claude Desktop or Cursor, read your meetings through a local helper.",
-          "اسمح لتطبيق مساعد على هذا الجهاز، مثل Claude Desktop أو Cursor، بقراءة اجتماعاتك عبر برنامج مساعد محلي.")}>
+        hint={tr("Let an assistant app on this computer, such as Claude Desktop, read your meetings through a local helper.",
+          "اسمح لتطبيق مساعد على هذا الجهاز، مثل Claude Desktop، بقراءة اجتماعاتك عبر برنامج مساعد محلي.")}>
         <div className="banner warn" style={{ marginBottom: 10, flexDirection: "column", alignItems: "flex-start", gap: 6 }}>
           <div style={{ display: "flex", gap: 8, alignItems: "center", fontWeight: 600 }}><I.warn />{warningLead}</div>
           <ul style={{ margin: 0, paddingInlineStart: 20, lineHeight: 1.6 }}>
@@ -592,13 +634,15 @@ function AIApps({ ctx, settings, save }: SP & { ctx: Ctx }) {
       </Section>
       {info && (
         <Section title={tr("Connect an app", "اربط تطبيقاً")}>
-          {on
-            ? <div className="banner info" role="status" style={{ marginBottom: 12 }}><I.ok size={15} />{tr(
-              "Access is on. Connect an app below, then ask it about your meetings.",
-              "الوصول مفعّل. اربط تطبيقاً أدناه ثم اسأله عن اجتماعاتك.")}</div>
-            : <p className="faint" role="status" style={{ fontSize: 13, margin: "0 0 12px" }}>{tr(
-              "Turn on the switch above first: until then the helper refuses every question.",
-              "فعّل الخيار أعلاه أولاً: إلى أن تفعله يرفض البرنامج المساعد كل سؤال.")}</p>}
+          <div role="status" style={{ display: "flex", gap: 8, alignItems: "baseline", fontSize: 13, margin: "0 0 12px",
+            color: !on && clients.length > 0 ? "var(--warn)" : on && clients.length > 0 ? "var(--text)" : "var(--text-2)" }}>
+            <span aria-hidden="true" style={{ flex: "none", width: 9, height: 9, borderRadius: "50%", boxSizing: "border-box",
+              transform: "translateY(0.5px)",
+              ...(on && clients.length > 0 ? { background: "var(--ok)" }
+                : !on && clients.length > 0 ? { background: "var(--warn)" }
+                  : { border: "1.5px solid var(--text-2)" }) }} />
+            <span style={{ minWidth: 0, overflowWrap: "anywhere" }}>{statusText}</span>
+          </div>
           <div className="seg" role="tablist" style={{ marginBottom: 12 }}>
             {apps.map(([id, label]) => <button key={id} role="tab" aria-selected={app === id}
               className={app === id ? "on" : ""} onClick={() => setApp(id)}>{label}</button>)}
@@ -640,16 +684,33 @@ function AIApps({ ctx, settings, save }: SP & { ctx: Ctx }) {
           )}
           {app === "other" && (
             <>
-              <ol style={stepsStyle}>
-                <li>{tr("Open the app's MCP settings and add a custom (stdio) server.", "افتح إعدادات MCP في التطبيق وأضف خادماً مخصصاً (stdio).")}</li>
-                <li>{tr("Paste this JSON (merge it into mcpServers).", "الصق هذا JSON (ادمجه داخل mcpServers).")}</li>
-              </ol>
-              <div className="codeblock" dir="ltr" style={{ whiteSpace: "pre-wrap" }}>{json}</div>
-              <button className="btn sm" style={{ marginTop: 8 }} onClick={() => copy(json, tr("JSON copied", "تم نسخ JSON"))}>
-                <I.copy size={14} />{tr("Copy JSON", "انسخ JSON")}</button>
-              <p className="faint" style={{ fontSize: 12.5, margin: "10px 0 0" }}>{tr(
-                "Any app that supports local MCP servers works the same way.",
-                "أي تطبيق يدعم خوادم MCP المحلية يعمل بالطريقة نفسها.")}</p>
+              <p style={{ fontSize: 13, margin: "0 0 10px" }}>{tr(
+                "Works with any app that supports local MCP servers. Add a new local (stdio) server in that app with these values:",
+                "يعمل مع أي تطبيق يدعم خوادم MCP المحلية. أضف في ذلك التطبيق خادماً محلياً (stdio) بهذه القيم:")}</p>
+              <div style={{ display: "flex", flexDirection: "column", gap: 10, marginBottom: 12 }}>
+                {rows.map(([label, value, toCopy]) => (
+                  <div key={label} style={{ display: "flex", gap: 8, alignItems: "flex-start" }}>
+                    <div style={{ flex: "1 1 0", minWidth: 0 }}>
+                      <div className="faint" style={{ fontSize: 12, marginBottom: 2 }}>{label}</div>
+                      <div dir="ltr" style={{ fontFamily: "var(--mono)", fontSize: 12, background: "var(--surface-3)", borderRadius: 8,
+                        padding: "6px 10px", whiteSpace: "pre-wrap", overflowWrap: "anywhere", wordBreak: "break-all", textAlign: "left", minHeight: 18 }}>{value}</div>
+                    </div>
+                    <button className="btn sm" style={{ flex: "none", marginTop: 18 }} disabled={!toCopy}
+                      aria-label={`${tr("Copy", "انسخ")}: ${label}`}
+                      onClick={() => copy(toCopy, tr("Copied", "تم النسخ"))}>
+                      <I.copy size={14} />{tr("Copy", "انسخ")}</button>
+                  </div>
+                ))}
+              </div>
+              <details style={{ marginBottom: 10 }}>
+                <summary style={{ cursor: "pointer", fontSize: 13 }}>{tr("Show as JSON", "عرض بصيغة JSON")}</summary>
+                <div className="codeblock" dir="ltr" style={{ whiteSpace: "pre-wrap", marginTop: 8 }}>{json}</div>
+                <button className="btn sm" style={{ marginTop: 8 }} onClick={() => copy(json, tr("JSON copied", "تم نسخ JSON"))}>
+                  <I.copy size={14} />{tr("Copy JSON", "انسخ JSON")}</button>
+              </details>
+              <p className="faint" style={{ fontSize: 12.5, margin: 0 }}>{tr(
+                "After adding it, restart that app and mention Modwen in your question.",
+                "بعد الإضافة أعد تشغيل ذلك التطبيق واذكر Modwen في سؤالك.")}</p>
             </>
           )}
         </Section>
