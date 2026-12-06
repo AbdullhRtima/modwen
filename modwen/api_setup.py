@@ -58,17 +58,33 @@ class Person(BaseModel):
     email: str | None = None
 
 
+def _ps_quote(v: str) -> str:
+    """A PowerShell single-quoted string: single quotes doubled inside. PowerShell also treats the curly single
+    quotes U+2018-201B as quotes, so those are doubled too."""
+    return "'" + re.sub("(['‘’‚‛])", r"\1\1", v) + "'"
+
+
 def ai_apps_command(python: str, env: dict[str, str], windows: bool) -> str:
     """One line that starts the MCP helper with the same data folder and config as this app."""
     if windows:  # PowerShell: single quotes, doubled inside
-        # PowerShell also treats the curly single quotes U+2018-201B as quotes, so double those too
-        q = lambda v: "'" + re.sub("(['‘’‚‛])", r"\1\1", v) + "'"  # noqa: E731
-        sets = "".join(f"$env:{k}={q(v)}; " for k, v in env.items())
-        return f"{sets}& {q(python)} -P -m modwen mcp"
+        sets = "".join(f"$env:{k}={_ps_quote(v)}; " for k, v in env.items())
+        return f"{sets}& {_ps_quote(python)} -P -m modwen mcp"
     import shlex
 
     sets = "".join(f"{k}={shlex.quote(v)} " for k, v in env.items())
     return f"{sets}{shlex.quote(python)} -P -m modwen mcp"  # -P: never import from the app's working folder
+
+
+CLAUDE_CODE_REMOVE = "claude mcp remove modwen --scope user"
+
+
+def claude_code_add_command(python: str, env: dict[str, str], windows: bool) -> str:
+    """The `claude mcp add` line for Claude Code: one `-e KEY=VALUE` per env entry, each a single quoted argument."""
+    import shlex
+
+    q = _ps_quote if windows else shlex.quote
+    sets = "".join(f"-e {q(f'{k}={v}')} " for k, v in env.items())
+    return f"claude mcp add modwen --scope user {sets}-- {q(python)} -P -m modwen mcp"
 
 
 def _get(cfg, path: str):
@@ -267,6 +283,8 @@ def register(app: FastAPI, s) -> None:  # noqa: C901 - a flat list of small rout
         return {"enabled": bool(s.cfg.app.ai_apps_access),
                 "command": ai_apps_command(sys.executable, env, windows),
                 "command_shell": "powershell" if windows else "sh",
+                "claude_code_command": claude_code_add_command(sys.executable, env, windows),
+                "claude_code_remove": CLAUDE_CODE_REMOVE,
                 "client_config": {"mcpServers": {"modwen": server}},
                 "python": sys.executable, "config_path": config_path, "data_dir": env["MODWEN_DATA_DIR"]}
 

@@ -220,6 +220,19 @@ def test_tools_list_exact(on):
         assert t["inputSchema"]["type"] == "object" and t["description"]
 
 
+def test_tools_can_be_found_by_the_arabic_name(on):
+    """An assistant app that loads tools by keyword search looks for the name the user typed. Asked in Arabic about
+    «مدوّن» it found nothing, because every description was English only. Each tool carries the name in Latin and in
+    both common Arabic spellings (with and without the shadda)."""
+    srv = new_server()
+    for t in rpc(srv, "tools/list")["result"]["tools"]:
+        for name in ("Modwen", "مدون", "مدوّن", "اجتماع"):
+            assert name in t["description"], (t["name"], name)
+    instructions = rpc(srv, "initialize", {"protocolVersion": "2025-11-25"})["result"]["instructions"]
+    for name in ("Modwen", "مدون", "مدوّن", "مُدوَّن"):
+        assert name in instructions
+
+
 def test_tools_list_works_when_off(cfg, store):
     write_config(cfg, False)
     assert len(rpc(new_server(), "tools/list")["result"]["tools"]) == 4
@@ -628,6 +641,74 @@ def test_powershell_quoting_doubles_curly_quotes():
     win = ai_apps_command("C:\\py.exe", env, windows=True)
     assert win.startswith("$env:MODWEN_DATA_DIR='C:\\Users\\O\u2019\u2019Brien\\x; calc "
                           "\u2018\u2018a\u201a\u201a b\u201b\u201b'; ")
+
+
+def test_claude_code_add_command_quoting():
+    import shlex
+
+    from modwen.api_setup import claude_code_add_command
+
+    env = {"MODWEN_DATA_DIR": "C:\\Users\\O'Neil\\My Data", "MODWEN_CONFIG": "C:\\Users\\O\u2019Brien\\\u2018c\u201b.yaml"}
+    py = "C:\\Program Files\\Py thon\\python.exe"
+    win = claude_code_add_command(py, env, windows=True)
+    assert win == ("claude mcp add modwen --scope user "
+                   "-e 'MODWEN_DATA_DIR=C:\\Users\\O''Neil\\My Data' "
+                   "-e 'MODWEN_CONFIG=C:\\Users\\O\u2019\u2019Brien\\\u2018\u2018c\u201b\u201b.yaml' "
+                   "-- 'C:\\Program Files\\Py thon\\python.exe' -P -m modwen mcp")
+
+    env = {"MODWEN_DATA_DIR": "/home/o'n/My Data", "MODWEN_CONFIG": "/home/o\u2019n/\u2018c\u201b $x.yaml"}
+    posix = claude_code_add_command("/opt/my py/python", env, windows=False)
+    assert posix.startswith("claude mcp add modwen --scope user -e ")
+    assert shlex.split(posix) == ["claude", "mcp", "add", "modwen", "--scope", "user",
+                                  "-e", "MODWEN_DATA_DIR=/home/o'n/My Data",
+                                  "-e", "MODWEN_CONFIG=/home/o\u2019n/\u2018c\u201b $x.yaml",
+                                  "--", "/opt/my py/python", "-P", "-m", "modwen", "mcp"]
+    # no env at all: still a valid command
+    assert claude_code_add_command("/p/python", {}, windows=False) == (
+        "claude mcp add modwen --scope user -- /p/python -P -m modwen mcp")
+
+
+def test_ai_apps_api_gives_a_claude_code_command(cfg, monkeypatch):
+    monkeypatch.setenv("MODWEN_TOKEN", "super-secret-token")
+    monkeypatch.setenv("PYTHONPATH", "C:/some dir/src")
+    s, c = _client(cfg)
+    r = c.get("/api/ai-apps").json()
+    cmd = r["claude_code_command"]
+    assert cmd.startswith("claude mcp add modwen --scope user ")
+    assert "--scope user" in cmd and " -P -m modwen mcp" in cmd
+    assert "MODWEN_DATA_DIR=" in cmd and "MODWEN_CONFIG=" in cmd and "PYTHONPATH=" in cmd
+    assert "MODWEN_TOKEN" not in cmd and "super-secret-token" not in cmd
+    assert " -- " in cmd and cmd.index(" -- ") < cmd.index(" -P -m modwen mcp")
+    assert r["claude_code_remove"] == "claude mcp remove modwen --scope user"
+    assert "MODWEN_TOKEN" not in json.dumps(r) and "super-secret-token" not in json.dumps(r)
+    assert "claude mcp add" not in r["command"]  # the existing fields are unchanged
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell quoting is only exercised on Windows")
+@pytest.mark.parametrize("shell", ["pwsh", "powershell"])
+def test_claude_code_add_command_arrives_intact_through_powershell(shell, tmp_path):
+    """The command is pasted into PowerShell: run its real tail with `claude` swapped for a stand-in that prints argv."""
+    import shutil
+
+    from modwen.api_setup import _ps_quote, claude_code_add_command
+
+    exe = shutil.which(shell)
+    if not exe:
+        pytest.skip(f"{shell} is not on PATH")
+    env = {"MODWEN_DATA_DIR": "C:\\Users\\O'Neil\\My Data", "MODWEN_CONFIG": "C:\\Users\\O\u2019Brien\\\u2018c\u201b d.yaml"}
+    py = "C:\\Program Files\\Py thon\\python.exe"
+    cmd = claude_code_add_command(py, env, windows=True)
+    assert cmd.startswith("claude mcp add ")
+    one_liner = "import sys,json;print(json.dumps(sys.argv[1:]))"
+    script = f"& {_ps_quote(sys.executable)} -c '{one_liner}' {cmd[len('claude '):]}"
+    p = subprocess.run([exe, "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, timeout=120,
+                       cwd=tmp_path)
+    assert p.returncode == 0, (p.stdout + p.stderr).decode("utf-8", "replace")
+    assert json.loads(p.stdout.decode("utf-8").strip()) == [
+        "mcp", "add", "modwen", "--scope", "user",
+        "-e", f"MODWEN_DATA_DIR={env['MODWEN_DATA_DIR']}",
+        "-e", f"MODWEN_CONFIG={env['MODWEN_CONFIG']}",
+        "--", py, "-P", "-m", "modwen", "mcp"]
 
 
 def test_config_default_and_editable():

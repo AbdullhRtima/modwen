@@ -179,6 +179,7 @@ export type AIApps = {
   enabled: boolean; command: string; command_shell: "powershell" | "sh";
   client_config: { mcpServers: { modwen: { command: string; args: string[]; env: Record<string, string> } } };
   python: string; config_path: string; data_dir: string;
+  claude_code_command: string; claude_code_remove: string;
 };
 
 export const setup = {
