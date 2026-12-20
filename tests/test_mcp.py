@@ -1029,6 +1029,7 @@ def test_readonly_uri_opens_a_database_in_an_awkward_folder(data_dir):
         conn.close()
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="network share (UNC) paths exist only on Windows")
 def test_readonly_uri_for_a_network_share_is_accepted_by_sqlite():
     """R5-2: Path.as_uri() gives file://server/share/x.db and SQLite answers "invalid uri authority"."""
     from modwen.mcp_server import _readonly_uri
