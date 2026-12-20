@@ -23,6 +23,11 @@ def data_dir(monkeypatch):
     monkeypatch.setenv("MODWEN_DATA_DIR", str(d))
     monkeypatch.setenv("MODWEN_KEYSTORE", "file")  # never touch the real OS keychain in tests
     monkeypatch.setenv("MODWEN_CONFIG", str(d / "config.yaml"))  # saves never leave the test folder
+    import modwen.config
+
+    # find_config_file() treats a MODWEN_CONFIG that does not exist yet as "not set" and falls back to the OS
+    # default path: pin that to the test folder so no test can ever read or write the real config.
+    monkeypatch.setattr(modwen.config, "default_config_path", lambda: d / "config.yaml")
     monkeypatch.chdir(d)  # so ./config.yaml from the repo is not picked up
     yield d
     shutil.rmtree(d, ignore_errors=True)

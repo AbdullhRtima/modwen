@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useState } from "react";
-import { api, setup, SetupStatus } from "../api";
+import { AIApps as AIAppsInfo, api, setup, SetupStatus } from "../api";
 import type { Ctx } from "../App";
 import { I } from "../components/icons";
 import JobProgress, { useJob } from "../components/JobProgress";
@@ -7,11 +7,12 @@ import { useServerEvents } from "../events";
 import { desktop, UpdateInfo } from "../desktop";
 import { Key, useI18n } from "../i18n";
 
-type Tab = "general" | "audio" | "transcription" | "ai" | "notifications" | "privacy" | "about";
+type Tab = "general" | "audio" | "transcription" | "ai" | "notifications" | "privacy" | "aiapps" | "about";
 const TABS: [Tab, string, string, (p: { size?: number }) => JSX.Element][] = [
   ["general", "General", "عام", I.settings], ["audio", "Audio", "الصوت", I.record],
   ["transcription", "Transcription", "التفريغ", I.live], ["ai", "AI model", "نموذج الذكاء الاصطناعي", I.chip],
   ["notifications", "Notifications", "الإشعارات", I.bell], ["privacy", "Privacy", "الخصوصية", I.privacy],
+  ["aiapps", "AI apps", "تطبيقات الذكاء الاصطناعي", I.network],
   ["about", "About", "حول", I.info]];
 
 type Profiles = Awaited<ReturnType<typeof api.profiles>>;
@@ -65,6 +66,7 @@ export default function Settings({ ctx }: { ctx: Ctx }) {
           {tab === "ai" && <AIModel ctx={ctx} st={st} reload={reload} />}
           {tab === "notifications" && <Notifications settings={settings} save={save} />}
           {tab === "privacy" && <Privacy settings={settings} save={save} />}
+          {tab === "aiapps" && <AIApps ctx={ctx} settings={settings} save={save} />}
           {tab === "about" && <About st={st} ctx={ctx} />}
         </>
       )}
@@ -517,6 +519,228 @@ function Privacy({ settings, save }: SP) {
       <Section title={tr("Local only, always", "محلي فقط، دائماً")}>
         <ul className="promise">{points.map(([icon, text], i) => <li key={i}><span className="pi">{icon}</span><span>{text}</span></li>)}</ul>
       </Section>
+    </div>
+  );
+}
+
+function AIApps({ ctx, settings, save }: SP & { ctx: Ctx }) {
+  const { tr, lang } = useI18n();
+  const [info, setInfo] = useState<AIAppsInfo | null>(null);
+  const load = () => setup.aiApps().then(setInfo).catch((e) => ctx.fail(e));
+  useEffect(() => {
+    load();
+    // Keep the connection status fresh; a failed poll stays silent.
+    const timer = setInterval(() => { setup.aiApps().then(setInfo).catch(() => {}); }, 4000);
+    return () => clearInterval(timer);
+  }, []);
+  const ago = (iso: string): string => {
+    const ms = Date.now() - new Date(iso).getTime();
+    if (Number.isNaN(ms)) return "";
+    const min = Math.floor(Math.max(ms, 0) / 60000);
+    if (min < 1) return tr("just now", "الآن");
+    if (min < 60) return tr(`${min} min ago`, `قبل ${min} دقيقة`);
+    if (min < 1440) { const h = Math.floor(min / 60); return tr(`${h} h ago`, `قبل ${h} ساعة`); }
+    return new Date(iso).toLocaleDateString(lang === "ar" ? "ar" : undefined);
+  };
+  const warningLead = tr("Before you turn this on", "قبل التفعيل");
+  const warning = [
+    tr("An AI app you connect can read your meetings, notes and transcripts. It cannot change or delete anything.",
+      "يستطيع تطبيق الذكاء الاصطناعي الذي تربطه قراءة اجتماعاتك وملاحظاتك ونصوصها. لا يستطيع تعديل أو حذف أي شيء."),
+    tr("The AI app may send what it reads to its own online model under that app's privacy terms, so this text can leave this computer. Modwen itself still sends nothing.",
+      "قد يرسل التطبيق ما يقرؤه إلى نموذجه على الإنترنت حسب شروط خصوصيته، أي قد يغادر هذا النص جهازك. مُدوَّن نفسه لا يرسل شيئاً."),
+    tr("Turning this off stops any further reading; what the app already read stays with it.",
+      "إيقاف هذا الخيار يمنع أي قراءة جديدة؛ وما قرأه التطبيق سابقاً يبقى عنده."),
+    tr("Anything said in a meeting reaches the AI app as text, so someone in a meeting could try to steer the app through what they say; watch what it does with its other tools.",
+      "كل ما يُقال في الاجتماع يصل إلى التطبيق كنص، لذا قد يحاول أحد المشاركين توجيه التطبيق عبر كلامه؛ انتبه لما يفعله التطبيق بأدواته الأخرى."),
+  ];
+  const on = Boolean(settings["app.ai_apps_access"]);
+  const [asking, setAsking] = useState(false);
+  const apply = async (want: boolean) => {
+    setAsking(false);
+    await save({ "app.ai_apps_access": want });
+    load();
+  };
+  const toggle = (want: boolean) => {
+    if (want) setAsking(true);
+    else apply(false);
+  };
+  const json = info ? JSON.stringify(info.client_config, null, 2) : "";
+  const copy = async (text: string, msg: string) => {
+    try {
+      if (!navigator.clipboard) throw new Error("no clipboard");
+      await navigator.clipboard.writeText(text);
+      ctx.toast(msg);
+    } catch {
+      ctx.toast(tr("Couldn't copy. Select the text and copy it by hand.", "تعذّر النسخ. حدّد النص وانسخه يدوياً."));
+    }
+  };
+  const clients = info?.clients ?? [];
+  const unknownApp = tr("an AI app", "تطبيق ذكاء اصطناعي");
+  const clientNames = Array.from(new Set(clients.map((c) => c.name || unknownApp))).join(tr(", ", "، "));
+  const lastCall = clients.reduce<string | null>((best, c) => {
+    if (!c.last_call_at || Number.isNaN(new Date(c.last_call_at).getTime())) return best;
+    return !best || new Date(c.last_call_at).getTime() > new Date(best).getTime() ? c.last_call_at : best;
+  }, null);
+  const lastAgo = lastCall ? ago(lastCall) : "";
+  let statusText: string;
+  if (on && clients.length > 0) {
+    statusText = tr(`Connected: ${clientNames}`, `متصل: ${clientNames}`)
+      + (lastAgo ? tr(` · last read ${lastAgo}`, ` · آخر قراءة ${lastAgo}`) : "");
+  } else if (on) {
+    statusText = tr("No app connected yet. This line updates by itself when one connects.",
+      "لا يوجد تطبيق متصل بعد. يتحدّث هذا السطر تلقائياً عند اتصال تطبيق.");
+  } else if (clients.length > 0) {
+    statusText = tr(`${clientNames} is connected, but access is off, so every question is refused.`,
+      `${clientNames} متصل، لكن الوصول متوقف، لذا يُرفض كل سؤال.`);
+  } else {
+    statusText = tr("Turn on the switch above first: until then the helper refuses every question.",
+      "فعّل الخيار أعلاه أولاً: إلى أن تفعله يرفض البرنامج المساعد كل سؤال.");
+  }
+  const [app, setApp] = useState<"desktop" | "code" | "other">("desktop");
+  const apps: ["desktop" | "code" | "other", string][] = [
+    ["desktop", "Claude Desktop"], ["code", "Claude Code"], ["other", tr("Other app", "تطبيق آخر")]];
+  const srv = info?.client_config.mcpServers.modwen;
+  const envText = srv ? Object.entries(srv.env ?? {}).map(([k, v]) => `${k}=${v}`).join("\n") : "";
+  const rows: [string, string, string][] = srv ? [
+    [tr("Name", "الاسم"), "modwen", "modwen"],
+    [tr("Command", "الأمر"), srv.command, srv.command],
+    [tr("Arguments", "المعاملات"), (srv.args ?? []).join(" "), (srv.args ?? []).join(" ")],
+    [tr("Environment variables", "متغيرات البيئة"), envText, envText],
+  ] : [];
+  const stepsStyle = { margin: "0 0 10px", paddingInlineStart: 20, lineHeight: 1.7 };
+  return (
+    <div className="set-stack">
+      <Section title={tr("AI apps", "تطبيقات الذكاء الاصطناعي")}
+        hint={tr("Let an assistant app on this computer, such as Claude Desktop, read your meetings through a local helper.",
+          "اسمح لتطبيق مساعد على هذا الجهاز، مثل Claude Desktop، بقراءة اجتماعاتك عبر برنامج مساعد محلي.")}>
+        <div className="banner warn" style={{ marginBottom: 10, flexDirection: "column", alignItems: "flex-start", gap: 6 }}>
+          <div style={{ display: "flex", gap: 8, alignItems: "center", fontWeight: 600 }}><I.warn />{warningLead}</div>
+          <ul style={{ margin: 0, paddingInlineStart: 20, lineHeight: 1.6 }}>
+            {warning.map((line, i) => <li key={i}>{line}</li>)}
+          </ul>
+        </div>
+        <label className="check"><input type="checkbox" checked={on} onChange={(e) => toggle(e.target.checked)} />
+          <I.network size={15} />{tr("Allow AI apps to read my meetings (read-only)", "اسمح لتطبيقات الذكاء الاصطناعي بقراءة اجتماعاتي (قراءة فقط)")}</label>
+        {asking && !on && (
+          <div className="banner warn" role="alertdialog" style={{ marginTop: 10, flexDirection: "column", alignItems: "flex-start", gap: 10 }}>
+            <div style={{ display: "flex", gap: 8, alignItems: "center" }}><I.warn />{tr("Turn on read access for AI apps? Read the warning above first.",
+              "هل تريد تفعيل وصول تطبيقات الذكاء الاصطناعي للقراءة؟ اقرأ التحذير أعلاه أولاً.")}</div>
+            <div style={{ display: "flex", gap: 8 }}>
+              <button className="btn primary sm" onClick={() => apply(true)}>{tr("Turn on", "تفعيل")}</button>
+              <button className="btn sm" onClick={() => setAsking(false)}>{tr("Cancel", "إلغاء")}</button>
+            </div>
+          </div>
+        )}
+      </Section>
+      {info && (
+        <Section title={tr("Connect an app", "اربط تطبيقاً")}>
+          <div role="status" style={{ display: "flex", gap: 8, alignItems: "baseline", fontSize: 13, margin: "0 0 12px",
+            color: !on && clients.length > 0 ? "var(--warn)" : on && clients.length > 0 ? "var(--text)" : "var(--text-2)" }}>
+            <span aria-hidden="true" style={{ flex: "none", width: 9, height: 9, borderRadius: "50%", boxSizing: "border-box",
+              transform: "translateY(0.5px)",
+              ...(on && clients.length > 0 ? { background: "var(--ok)" }
+                : !on && clients.length > 0 ? { background: "var(--warn)" }
+                  : { border: "1.5px solid var(--text-2)" }) }} />
+            <span style={{ minWidth: 0, overflowWrap: "anywhere" }}>{statusText}</span>
+          </div>
+          <div className="seg" role="tablist" style={{ marginBottom: 12 }}>
+            {apps.map(([id, label]) => <button key={id} role="tab" aria-selected={app === id}
+              className={app === id ? "on" : ""} onClick={() => setApp(id)}>{label}</button>)}
+          </div>
+          {app === "desktop" && (
+            <>
+              <ol style={stepsStyle}>
+                <li>{tr("In Claude Desktop open Settings → Developer → Edit Config. A folder opens with the file claude_desktop_config.json; open it in a text editor.",
+                  "في Claude Desktop افتح الإعدادات ← المطوّر ← تعديل الإعداد (Edit Config). يفتح مجلد فيه الملف claude_desktop_config.json؛ افتحه بمحرر نصوص.")}</li>
+                <li>{tr("If the file is empty, paste the JSON below and save. If it already has settings, add the \"mcpServers\" part inside the outer braces, with a comma between it and the rest, and save.",
+                  "إن كان الملف فارغاً، الصق JSON أدناه واحفظ. وإن كانت فيه إعدادات، أضف جزء \"mcpServers\" داخل القوسين الخارجيين مع فاصلة بينه وبين الباقي، ثم احفظ.")}</li>
+                <li>{tr("Quit Claude Desktop completely (from its tray or menu bar icon, not just the window) and open it again.",
+                  "أغلق Claude Desktop تماماً (من أيقونته في شريط النظام، لا بإغلاق النافذة فقط) ثم افتحه من جديد.")}</li>
+                <li>{tr("In a new chat, modwen appears in the tools list. Ask about your meetings and allow the tool when Claude asks.",
+                  "في محادثة جديدة يظهر modwen ضمن قائمة الأدوات. اسأل عن اجتماعاتك واسمح بالأداة عندما يطلب Claude.")}</li>
+              </ol>
+              <div className="codeblock" dir="ltr" style={{ whiteSpace: "pre-wrap" }}>{json}</div>
+              <button className="btn sm" style={{ marginTop: 8 }} onClick={() => copy(json, tr("JSON copied", "تم نسخ JSON"))}>
+                <I.copy size={14} />{tr("Copy JSON", "انسخ JSON")}</button>
+            </>
+          )}
+          {app === "code" && (
+            <>
+              <ol style={stepsStyle}>
+                <li>{tr("Open a terminal (PowerShell on Windows).", "افتح الطرفية (PowerShell في ويندوز).")}</li>
+                <li>{tr("Paste this command and press Enter. It works from any folder.", "الصق هذا الأمر واضغط Enter. يعمل من أي مجلد.")}</li>
+              </ol>
+              <div className="codeblock" dir="ltr">{info.claude_code_command}</div>
+              <button className="btn sm" style={{ marginTop: 8 }} onClick={() => copy(info.claude_code_command, tr("Command copied", "تم نسخ الأمر"))}>
+                <I.copy size={14} />{tr("Copy command", "انسخ الأمر")}</button>
+              <ol start={3} style={{ ...stepsStyle, margin: "14px 0 10px" }}>
+                <li>{tr("Start claude and type /mcp: you should see modwen connected.", "شغّل claude واكتب /mcp: يجب أن ترى modwen متصلاً.")}</li>
+                <li>{tr("To disconnect later:", "لفصله لاحقاً:")}</li>
+              </ol>
+              <div className="codeblock" dir="ltr">{info.claude_code_remove}</div>
+              <button className="btn sm" style={{ marginTop: 8 }} onClick={() => copy(info.claude_code_remove, tr("Command copied", "تم نسخ الأمر"))}>
+                <I.copy size={14} />{tr("Copy command", "انسخ الأمر")}</button>
+            </>
+          )}
+          {app === "other" && (
+            <>
+              <p style={{ fontSize: 13, margin: "0 0 10px" }}>{tr(
+                "Works with any app that supports local MCP servers. Add a new local (stdio) server in that app with these values:",
+                "يعمل مع أي تطبيق يدعم خوادم MCP المحلية. أضف في ذلك التطبيق خادماً محلياً (stdio) بهذه القيم:")}</p>
+              <div style={{ display: "flex", flexDirection: "column", gap: 10, marginBottom: 12 }}>
+                {rows.map(([label, value, toCopy]) => (
+                  <div key={label} style={{ display: "flex", gap: 8, alignItems: "flex-start" }}>
+                    <div style={{ flex: "1 1 0", minWidth: 0 }}>
+                      <div className="faint" style={{ fontSize: 12, marginBottom: 2 }}>{label}</div>
+                      <div dir="ltr" style={{ fontFamily: "var(--mono)", fontSize: 12, background: "var(--surface-3)", borderRadius: 8,
+                        padding: "6px 10px", whiteSpace: "pre-wrap", overflowWrap: "anywhere", wordBreak: "break-all", textAlign: "left", minHeight: 18 }}>{value}</div>
+                    </div>
+                    <button className="btn sm" style={{ flex: "none", marginTop: 18 }} disabled={!toCopy}
+                      aria-label={`${tr("Copy", "انسخ")}: ${label}`}
+                      onClick={() => copy(toCopy, tr("Copied", "تم النسخ"))}>
+                      <I.copy size={14} />{tr("Copy", "انسخ")}</button>
+                  </div>
+                ))}
+              </div>
+              <details style={{ marginBottom: 10 }}>
+                <summary style={{ cursor: "pointer", fontSize: 13 }}>{tr("Show as JSON", "عرض بصيغة JSON")}</summary>
+                <div className="codeblock" dir="ltr" style={{ whiteSpace: "pre-wrap", marginTop: 8 }}>{json}</div>
+                <button className="btn sm" style={{ marginTop: 8 }} onClick={() => copy(json, tr("JSON copied", "تم نسخ JSON"))}>
+                  <I.copy size={14} />{tr("Copy JSON", "انسخ JSON")}</button>
+              </details>
+              <p className="faint" style={{ fontSize: 12.5, margin: 0 }}>{tr(
+                "After adding it, restart that app and mention Modwen in your question.",
+                "بعد الإضافة أعد تشغيل ذلك التطبيق واذكر Modwen في سؤالك.")}</p>
+            </>
+          )}
+        </Section>
+      )}
+      {info && (
+        <Section title={tr("Try asking", "جرّب أن تسأل")}>
+          <p className="faint" style={{ fontSize: 13, margin: "0 0 8px" }}>{tr(
+            "Name Modwen in your question, so the app knows where to look.",
+            "اذكر Modwen في سؤالك ليعرف التطبيق أين يبحث.")}</p>
+          <ul style={{ margin: "0 0 10px", paddingInlineStart: 20, lineHeight: 1.7 }}>
+            <li>{tr("What meetings do I have in Modwen?", "ما الاجتماعات الموجودة عندي في Modwen؟")}</li>
+            <li>{tr("In Modwen, what did we decide in my last meeting?", "من Modwen: ماذا قررنا في آخر اجتماع؟")}</li>
+            <li>{tr("List the action items from this week's Modwen meetings.", "اعرض مهام اجتماعات هذا الأسبوع من Modwen.")}</li>
+          </ul>
+          <p className="faint" style={{ fontSize: 12.5, margin: 0 }}>{tr(
+            "The AI app only reads; it cannot change or delete anything.",
+            "تطبيق الذكاء الاصطناعي يقرأ فقط؛ لا يستطيع تغيير أو حذف أي شيء.")}</p>
+        </Section>
+      )}
+      {info && (
+        <details className="card set-card">
+          <summary style={{ cursor: "pointer", fontSize: 13.5, fontWeight: 600 }}>{tr("Advanced: test the helper by hand", "متقدم: جرّب البرنامج المساعد يدوياً")}</summary>
+          <p className="faint" style={{ fontSize: 12.5, margin: "10px 0 6px" }}>{info.command_shell === "powershell"
+            ? tr("To test it in PowerShell.", "لتجربته في PowerShell.")
+            : tr("To test it in a terminal.", "لتجربته في الطرفية.")}</p>
+          <div className="codeblock" dir="ltr">{info.command}</div>
+          <button className="btn sm" style={{ marginTop: 8 }} onClick={() => copy(info.command, tr("Command copied", "تم نسخ الأمر"))}>
+            <I.copy size={14} />{tr("Copy command", "انسخ الأمر")}</button>
+        </details>
+      )}
     </div>
   );
 }

@@ -501,6 +501,15 @@ def cmd_llm(args) -> int:
     return 0
 
 
+def cmd_mcp(args) -> int:
+    """Read-only MCP server on stdin/stdout for AI apps. No config load, no log file: see modwen/mcp_server.py."""
+    from modwen.mcp_server import main as mcp_main
+
+    if args.config:  # the helper reads only MODWEN_CONFIG, so --config must reach it that way
+        os.environ["MODWEN_CONFIG"] = str(Path(args.config).expanduser().resolve())
+    return mcp_main()
+
+
 def cmd_init_config(args) -> int:
     from modwen.config import Config
 
@@ -514,6 +523,11 @@ def cmd_init_config(args) -> int:
 
 
 # ----------------------------------------------------------------------------------------------
+def _restart_argv(safe_path: bool) -> list[str]:
+    """argv for the restart: the same interpreter and command line, keeping ``-P`` (no cwd on sys.path) if it was set."""
+    return [sys.executable, *(["-P"] if safe_path else []), "-m", "modwen", *sys.argv[1:]]
+
+
 def _drop_foreign_dyld_paths() -> None:
     """macOS: DYLD_* variables (e.g. set by MATLAB) make Python load the wrong libcrypto and crash on
     `import ssl`. Modwen never needs them, so restart once without them."""
@@ -527,7 +541,7 @@ def _drop_foreign_dyld_paths() -> None:
     env["MODWEN_DYLD_CLEANED"] = "1"
     print(f"Note: ignoring {', '.join(keys)} for Modwen (it points Python at other apps' libraries).",
           file=sys.stderr)
-    os.execve(sys.executable, [sys.executable, "-m", "modwen", *sys.argv[1:]], env)
+    os.execve(sys.executable, _restart_argv(bool(sys.flags.safe_path)), env)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -593,6 +607,9 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("action", choices=["set", "delete", "check"])
     sp.add_argument("name", help="e.g. huggingface")
     sp.set_defaults(func=cmd_secret)
+
+    sp = sub.add_parser("mcp", help="read-only MCP server on stdin/stdout, started by an AI app (Claude Desktop...)")
+    sp.set_defaults(func=cmd_mcp)
 
     sp = sub.add_parser("init-config", help="write a config.yaml with all defaults")
     sp.add_argument("--path")
